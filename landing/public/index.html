@@ -3,12 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>vidcapture — record, cut and label your screen from the terminal</title>
-<meta name="description" content="A Rust CLI that records your screen and audio from the terminal on macOS, Linux, and Windows. Stop with one key, cut a precise range, and burn in timed labels — no GUI, no project files, no export dialog.">
+<title>vidcapture — record, cut, label and render trailers from the terminal</title>
+<meta name="description" content="A Rust CLI that records your screen and audio from the terminal on macOS, Linux, and Windows. Stop with one key, cut a precise range, burn in timed labels, and render launch trailers from a JSON timeline — no GUI, no project files, no export dialog.">
 <link rel="canonical" href="https://vidcapture.elvisbrevi.cl/">
 <meta property="og:type" content="website">
 <meta property="og:title" content="vidcapture">
-<meta property="og:description" content="Record your screen and audio from the terminal. Stop it with one key. Cut a precise range out of the result, and caption it, without opening an editor.">
+<meta property="og:description" content="Record your screen and audio from the terminal. Stop it with one key. Cut a precise range out of the result, caption it, and turn it into a trailer, without opening an editor.">
 <meta property="og:url" content="https://vidcapture.elvisbrevi.cl/">
 <meta name="twitter:card" content="summary">
 <meta name="theme-color" content="#0e0f11" media="(prefers-color-scheme: dark)">
@@ -27,6 +27,8 @@
       <a href="#record">record</a>
       <a href="#cut">cut</a>
       <a href="#label">label</a>
+      <a href="#render">render</a>
+      <a href="#agents">agents</a>
       <a href="#requirements">requirements</a>
       <a href="https://github.com/elvisbrevi/vidcapture">github ↗</a>
     </nav>
@@ -47,8 +49,8 @@
         <p class="eyebrow">Rust CLI for macOS, Linux &amp; Windows</p>
         <h1>Record your screen from the terminal. Stop&nbsp;it with one key.</h1>
         <p class="lede">
-          Cut a precise range out of the result, and caption it, without opening
-          an editor. No GUI, no project files, no export dialog — one binary that
+          Cut a precise range out of the result, caption it, and turn it into a
+          launch trailer, without opening an editor. No GUI, no project files, no export dialog — one binary that
           shells out to <code>ffmpeg</code> and gets out of the way.
         </p>
 
@@ -80,7 +82,10 @@
 <span class="o">Cut saved to vidcapture_2026-08-27_21-40-03_cut.mp4</span>
 
 <span class="p">$</span> vidcapture label talk.mp4 -l "text=Setting up,from=1m32s,to=2m"
-<span class="o">Labeled video saved to talk_labeled.mp4</span></code></pre>
+<span class="o">Labeled video saved to talk_labeled.mp4</span>
+
+<span class="p">$</span> vidcapture render trailer.json
+<span class="o">Rendered 24.0s to trailer.mp4</span></code></pre>
     </div>
   </section>
 
@@ -208,6 +213,88 @@
     </div>
   </section>
 
+  <!-- 04 · render -->
+  <section id="render" class="wrap step">
+    <header class="step-head">
+      <span class="step-n">04</span>
+      <h2><code>render</code> — trailers</h2>
+    </header>
+    <p>
+      Turns a JSON timeline into a launch-trailer style video in one ffmpeg
+      pass: clips with transitions, styled and animated text (pop, typewriter,
+      glitch, slide…), color bars, music placed anywhere with fades and
+      automatic ducking, built-in sound effects (whoosh, hit, boom, riser,
+      click), eased zoom keyframes, and timed effects (glitch, flash, shake,
+      vignette, grain).
+    </p>
+
+    <figure class="player">
+      <video class="trailer" src="/trailer.mp4" poster="/trailer.jpg" controls preload="none" playsinline width="1920" height="1080"></video>
+      <figcaption>This trailer, rendered by <code>vidcapture render</code> from one timeline.</figcaption>
+    </figure>
+
+<pre class="snippet"><code>{
+  "size": "1920x1080",
+  "clips": [
+    { "color": "#0b0b0f", "length": "2s" },
+    { "source": "demo.mp4", "from": "12s", "to": "20s", "zoom": "auto",
+      "transition": { "type": "fadeblack", "length": "400ms" } }
+  ],
+  "text": [
+    { "text": "Trailers", "from": 0.6, "to": 1.9, "preset": "hero", "animate": "pop" }
+  ],
+  "audio": [
+    { "source": "music.mp3", "fade_in": "1s", "fade_out": "1s", "duck": true },
+    { "sfx": "whoosh", "at": 1.7 }
+  ]
+}</code></pre>
+
+<pre class="snippet"><code><span class="p">$</span> vidcapture render trailer.json --check     <span class="m"># JSON report, renders nothing</span>
+<span class="p">$</span> vidcapture render trailer.json --preview   <span class="m"># fast draft + contact sheet</span>
+<span class="p">$</span> vidcapture render trailer.json             <span class="m"># trailer.mp4</span>
+<span class="p">$</span> vidcapture render --schema                 <span class="m"># every field, as JSON Schema</span>
+<span class="p">$</span> vidcapture zoom demo.mp4 --from 12s --to 20s   <span class="m"># auto-zoom keyframes</span></code></pre>
+
+    <p class="note">
+      <code>zoom</code> is Screen Studio–style auto-zoom: it finds where a
+      recording's activity is (cursor, typing) and prints keyframes that follow
+      it — or write <code>"zoom": "auto"</code> on a clip. The full timeline
+      reference is in the
+      <a href="https://github.com/elvisbrevi/vidcapture#trailers">README</a>.
+    </p>
+  </section>
+
+  <!-- agents -->
+  <section id="agents" class="wrap" aria-labelledby="agents-h">
+    <h2 id="agents-h" class="section-h">Built for AI agents</h2>
+    <div class="grid">
+      <article>
+        <h3><code>--json</code> results</h3>
+        <p>
+          <code>start</code>, <code>cut</code>, <code>label</code>, <code>render</code> and <code>zoom</code> print one object on stdout:
+          <code>{"ok": true, "output": "talk_cut.mp4", "warnings": []}</code>,
+          or <code>"ok": false</code> with the error and exit code 1.
+        </p>
+      </article>
+      <article>
+        <h3>Stop without a keyboard</h3>
+        <p>
+          Write <code>s</code> to <code>start</code>'s stdin, or send
+          <code>SIGINT</code>/<code>SIGTERM</code> on macOS and Linux. The MP4 is
+          finalized either way.
+        </p>
+      </article>
+      <article>
+        <h3>Ships agent skills</h3>
+        <p>
+          A release build installs a <code>vidcapture</code> usage skill and a
+          <code>vidcapture-trailer</code> skill for Claude Code, Codex and
+          OpenCode — ask for "a launch trailer from these clips".
+        </p>
+      </article>
+    </div>
+  </section>
+
   <section class="wrap" aria-labelledby="details-h">
     <h2 id="details-h" class="section-h">Small things that matter</h2>
     <div class="grid">
@@ -227,10 +314,10 @@
         </p>
       </article>
       <article>
-        <h3>Ships an agent skill</h3>
+        <h3>Check before you render</h3>
         <p>
-          A release build installs a <code>vidcapture</code> skill for Claude
-          Code, Codex and OpenCode, so your agent knows the flags too.
+          <code>render --check</code> reports every timeline problem as JSON,
+          with its path and a hint, so a mistake costs nothing.
         </p>
       </article>
     </div>
@@ -249,7 +336,8 @@
         requirement: <code>brew install ffmpeg</code>,
         <code>sudo apt install ffmpeg</code>, or
         <code>winget install Gyan.FFmpeg</code>. On macOS, <code>label</code>
-        needs the <code>drawtext</code> filter:
+        needs the <code>drawtext</code> filter and <code>render</code>'s text
+        needs libass:
         <code>brew install ffmpeg-full</code>, then
         <code>export PATH="$(brew --prefix ffmpeg-full)/bin:$PATH"</code>.
       </li>
@@ -260,8 +348,9 @@
         and Windows needs Stereo Mix or a virtual loopback
         (<code>vidcapture help</code> has the steps). Without it,
         <code>start</code> records the screen and microphone.
-        <code>cut</code> and <code>label</code> need neither audio devices nor
-        screen-recording permission.
+        <code>cut</code>, <code>label</code>, <code>render</code> and
+        <code>zoom</code> need neither audio devices nor screen-recording
+        permission.
       </li>
     </ul>
   </section>
