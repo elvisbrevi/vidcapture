@@ -234,9 +234,6 @@ fn run_ffmpeg(cmd: std::process::Command, output_path: &Path, verbose: bool) -> 
             platform.missing_filter_message("ass", "libass", "timeline texts")
         );
     }
-    if verbose {
-        anyhow::bail!("ffmpeg exited with {}", status);
-    }
     // The tail holds the error; the head is the long filtergraph echo. A
     // crashed ffmpeg logs nothing more, so the status is the only clue.
     // Progress lines end in `\r` and say nothing about the failure.
@@ -244,6 +241,9 @@ fn run_ffmpeg(cmd: std::process::Command, output_path: &Path, verbose: bool) -> 
         .split(['\r', '\n'])
         .filter(|l| !l.trim().is_empty() && !l.starts_with("frame="))
         .collect();
+    if verbose || lines.is_empty() {
+        anyhow::bail!("ffmpeg exited with {}", status);
+    }
     anyhow::bail!(
         "ffmpeg exited with {}:\n{}",
         status,
