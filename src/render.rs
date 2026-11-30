@@ -19,10 +19,11 @@ use crate::{output, terminal, zoom};
 const SHEET_COLUMNS: u32 = 4;
 const SHEET_ROWS: u32 = 2;
 
-pub fn run(args: RenderArgs) -> anyhow::Result<()> {
+/// The rendered video's path; `None` for `--schema` and `--check`.
+pub fn run(args: RenderArgs) -> anyhow::Result<Option<PathBuf>> {
     if args.schema {
         println!("{}", timeline::SCHEMA);
-        return Ok(());
+        return Ok(None);
     }
     let path = args
         .timeline
@@ -43,7 +44,7 @@ pub fn run(args: RenderArgs) -> anyhow::Result<()> {
         if let Err(issues) = &resolved {
             anyhow::bail!("timeline has {} problem(s)", issues.len());
         }
-        return Ok(());
+        return Ok(None);
     }
 
     let mut timeline = resolved.map_err(|issues| {
@@ -95,7 +96,7 @@ pub fn run(args: RenderArgs) -> anyhow::Result<()> {
         )?;
         eprintln!("Contact sheet saved to {}", sheet.display());
     }
-    Ok(())
+    Ok(Some(output_path))
 }
 
 pub fn run_zoom(args: ZoomArgs) -> anyhow::Result<()> {

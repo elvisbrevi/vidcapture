@@ -14,7 +14,6 @@ use std::path::PathBuf;
 /// `~/.claude/` once installed.
 const SKILL_FILES: &[&str] = &[
     "skills/vidcapture/SKILL.md",
-    "skills/vidcapture/references/trailer-render.md",
     "skills/vidcapture-trailer/SKILL.md",
 ];
 

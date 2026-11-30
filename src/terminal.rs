@@ -1,3 +1,6 @@
+use std::io::{BufRead, IsTerminal};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crossterm::event::{poll, read, Event, KeyCode};
@@ -67,6 +70,11 @@ pub fn format_capture_status(elapsed: Duration, duration: Option<Duration>) -> S
 /// longer one cleanly. Callers should invoke this from a poll loop so the
 /// user sees the timer advance without spamming the terminal.
 pub fn print_capture_status(elapsed: Duration, duration: Option<Duration>) {
+    // Redrawn every 100ms; outside a terminal (an agent, a log file) it would
+    // only fill the output with carriage returns.
+    if !std::io::stderr().is_terminal() {
+        return;
+    }
     let line = format_capture_status(elapsed, duration);
     eprint!("{}{}{}", CARRIAGE_RETURN, line, CLEAR_LINE);
     use std::io::Write;
@@ -85,30 +93,75 @@ pub struct StopKeyListener {
 impl StopKeyListener {
     /// Create a listener. Non-interactive terminals do not support raw mode;
     /// in that case the listener falls back to sleeping until the timeout.
+    ///
+    /// A caller with no keyboard, such as an agent, stops the capture by
+    /// writing `s` to a piped stdin or, on Unix, by sending SIGINT or SIGTERM.
     pub fn new() -> Self {
+        install_stop_signals();
+        if !std::io::stdin().is_terminal() {
+            std::thread::spawn(|| {
+                if read_until_stop_key(std::io::stdin().lock()) {
+                    STOP_REQUESTED.store(true, Ordering::SeqCst);
+                }
+            });
+        }
         Self {
             raw_mode_enabled: enable_raw_mode().is_ok(),
         }
     }
 
-    /// Wait for an `s` key press, returning false when the timeout expires.
+    /// Wait for an `s` key press or a stop request from stdin or a signal,
+    /// returning false when the timeout expires.
     pub fn wait_for_stop_key(&self, timeout: Duration) -> anyhow::Result<bool> {
-        if !self.raw_mode_enabled {
+        let key_pressed = if !self.raw_mode_enabled {
             std::thread::sleep(timeout);
-            return Ok(false);
-        }
-
-        if !poll(timeout)? {
-            return Ok(false);
-        }
-
-        if let Event::Key(key) = read()? {
-            Ok(matches!(key.code, KeyCode::Char('s' | 'S')))
+            false
+        } else if !poll(timeout)? {
+            false
         } else {
-            Ok(false)
-        }
+            matches!(read()?, Event::Key(key) if matches!(key.code, KeyCode::Char('s' | 'S')))
+        };
+        Ok(key_pressed || STOP_REQUESTED.load(Ordering::SeqCst))
     }
 }
+
+/// Set from the signal handler and the stdin reader thread.
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Read `reader` until an `s` arrives (true) or it ends (false). End of input
+/// is not a stop: a caller that passes `/dev/null` as stdin means "no input".
+fn read_until_stop_key(reader: impl BufRead) -> bool {
+    reader
+        .bytes()
+        .map_while(Result::ok)
+        .any(|byte| matches!(byte, b's' | b'S'))
+}
+
+/// Turn SIGINT and SIGTERM into a stop request, so a `kill <pid>` stops ffmpeg
+/// cleanly instead of killing vidcapture and leaving ffmpeg recording.
+#[cfg(unix)]
+fn install_stop_signals() {
+    extern "C" fn request_stop(signal: libc::c_int) {
+        // A second signal means "stop waiting": die the default way, so a
+        // hung ffmpeg can still be interrupted.
+        if STOP_REQUESTED.swap(true, Ordering::SeqCst) {
+            unsafe {
+                libc::signal(signal, libc::SIG_DFL);
+                libc::raise(signal);
+            }
+        }
+    }
+    let handler = request_stop as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    unsafe {
+        libc::signal(libc::SIGINT, handler);
+        libc::signal(libc::SIGTERM, handler);
+    }
+}
+
+// shortcut: Windows has no signal to send a console process, so an agent stops
+// a capture through stdin there; add SetConsoleCtrlHandler if one ever needs Ctrl+Break.
+#[cfg(not(unix))]
+fn install_stop_signals() {}
 
 impl Drop for StopKeyListener {
     fn drop(&mut self) {
@@ -116,15 +169,6 @@ impl Drop for StopKeyListener {
             let _ = disable_raw_mode();
         }
     }
-}
-
-/// Poll for an `s` key press for callers that need a one-shot check.
-///
-/// Capture orchestration should prefer [`StopKeyListener`] so raw mode is not
-/// repeatedly toggled during a recording.
-pub fn wait_for_stop_key(timeout: Duration) -> anyhow::Result<bool> {
-    let listener = StopKeyListener::new();
-    listener.wait_for_stop_key(timeout)
 }
 
 /// Let the Windows console interpret the ANSI escapes the status line and the
@@ -151,12 +195,29 @@ pub fn print_label_saved(path: &std::path::Path) {
 
 /// Print a colored warning message to stderr.
 pub fn print_warning(msg: &str) {
-    eprintln!("\x1b[33mwarning\x1b[0m: {}", msg);
+    WARNINGS.lock().unwrap().push(msg.to_string());
+    eprintln!("{}: {}", paint("warning", "33"), msg);
 }
 
 /// Print a colored error message to stderr.
 pub fn print_error(msg: &str) {
-    eprintln!("\x1b[31merror\x1b[0m: {}", msg);
+    eprintln!("{}: {}", paint("error", "31"), msg);
+}
+
+/// Every warning printed so far, for the `--json` result.
+static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub fn take_warnings() -> Vec<String> {
+    std::mem::take(&mut WARNINGS.lock().unwrap())
+}
+
+/// Color `word` only for a terminal, so logs and agents read plain text.
+fn paint(word: &str, color: &str) -> String {
+    if std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none() {
+        format!("\x1b[{}m{}\x1b[0m", color, word)
+    } else {
+        word.to_string()
+    }
 }
 
 /// Format the help text for the platform this binary runs on.
@@ -183,6 +244,9 @@ pub fn format_help_for(platform: Platform) -> String {
     help.push_str("    render   Render a trailer from a timeline JSON file\n");
     help.push_str("    zoom     Print zoom keyframes that follow the activity in a video\n");
     help.push_str("    help     Show this help message with setup instructions\n\n");
+    help.push_str("GLOBAL FLAGS:\n");
+    help.push_str("        --json               Print the result of a command as one JSON object on stdout:\n");
+    help.push_str("                             {\"ok\", \"command\", \"output\" or \"error\", \"warnings\"}.\n\n");
 
     help.push_str("FLAGS (start):\n");
     help.push_str("    -d, --duration <TIME>    Capture duration. Stops automatically after this time.\n");
@@ -194,7 +258,9 @@ pub fn format_help_for(platform: Platform) -> String {
     help.push_str("                             Default: current working directory.\n");
     help.push_str("                             Example: ./recordings/\n");
     help.push_str("                             Created if it does not exist. Filenames auto-increment on collision.\n");
-    help.push_str("    -v, --verbose            Show ffmpeg output while recording.\n\n");
+    help.push_str("    -v, --verbose            Show ffmpeg output while recording.\n");
+    help.push_str("    Without a keyboard, stop a capture by writing s to its stdin or,\n");
+    help.push_str("    on macOS and Linux, by sending it SIGINT or SIGTERM.\n\n");
 
     help.push_str("FLAGS (cut):\n");
     help.push_str("    <SOURCE>                 Path to the source video file. Required.\n");
@@ -388,6 +454,14 @@ pub fn print_help() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stdin_stops_on_s_but_not_on_end_of_input() {
+        assert!(read_until_stop_key(&b"xs\n"[..]));
+        assert!(read_until_stop_key(&b"S"[..]));
+        assert!(!read_until_stop_key(&b""[..]));
+        assert!(!read_until_stop_key(&b"q\n"[..]));
+    }
 
     #[test]
     fn stop_key_listener_returns_false_without_a_ready_key() {

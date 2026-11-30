@@ -11,6 +11,7 @@ mod terminal;
 mod timeline;
 mod zoom;
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use chrono::Local;
@@ -26,25 +27,53 @@ fn main() {
 
     let args = Args::parse();
 
-    let result = match args.command {
-        Command::Start(start_args) => run_capture(start_args),
-        Command::Cut(cut_args) => cut::run(cut_args),
-        Command::Label(label_args) => label::run(label_args),
-        Command::Render(render_args) => render::run(render_args),
-        Command::Zoom(zoom_args) => render::run_zoom(zoom_args),
+    let (name, result) = match args.command {
+        Command::Start(start_args) => ("start", run_capture(start_args).map(Some)),
+        Command::Cut(cut_args) => ("cut", cut::run(cut_args).map(Some)),
+        Command::Label(label_args) => ("label", label::run(label_args).map(Some)),
+        Command::Render(render_args) => ("render", render::run(render_args)),
+        Command::Zoom(zoom_args) => ("zoom", render::run_zoom(zoom_args).map(|_| None)),
         Command::Help => {
             terminal::print_help();
-            Ok(())
+            return;
         }
     };
 
-    if let Err(e) = result {
+    if let Err(e) = &result {
         terminal::print_error(&e.to_string());
+    }
+    if args.json {
+        println!("{}", json_result(name, &result, terminal::take_warnings()));
+    }
+    if result.is_err() {
         std::process::exit(1);
     }
 }
 
-fn run_capture(args: StartArgs) -> anyhow::Result<()> {
+/// The `--json` result: what an agent needs to act on without parsing the
+/// human messages on stderr.
+fn json_result(
+    command: &str,
+    result: &anyhow::Result<Option<PathBuf>>,
+    warnings: Vec<String>,
+) -> serde_json::Value {
+    match result {
+        Ok(output) => serde_json::json!({
+            "ok": true,
+            "command": command,
+            "output": output.as_ref().map(|p| p.to_string_lossy()),
+            "warnings": warnings,
+        }),
+        Err(e) => serde_json::json!({
+            "ok": false,
+            "command": command,
+            "error": e.to_string(),
+            "warnings": warnings,
+        }),
+    }
+}
+
+fn run_capture(args: StartArgs) -> anyhow::Result<PathBuf> {
     // Resolve output directory (creating it if -o is set), generate the
     // timestamped filename, and pick a non-colliding final path.
     let timestamp = Local::now();
@@ -76,11 +105,12 @@ fn run_capture(args: StartArgs) -> anyhow::Result<()> {
     // Create and start capture session
     let process = RealFfmpegProcess::new(ffmpeg_config);
     let mut session = CaptureSession::new(Box::new(process), args.duration);
-    session.start()?;
-
     // Keep raw mode active for the whole session. The listener's Drop
     // implementation restores the terminal even when capture returns an error.
+    // Created before ffmpeg starts, so a stop signal can never orphan it.
     let key_listener = terminal::StopKeyListener::new();
+    session.start()?;
+
 
     // Render the first status line. Subsequent ticks overwrite it in-place via
     // a carriage return; the line already includes the "press s to stop"
@@ -119,8 +149,9 @@ fn run_capture(args: StartArgs) -> anyhow::Result<()> {
         // user can copy/paste it (e.g. `ls ${Saved to ...}`).
         let display = output::segment_display_pattern(&path);
         terminal::print_saved(&display);
+        Ok(display)
     } else {
         terminal::print_saved(&path);
+        Ok(path)
     }
-    Ok(())
 }
