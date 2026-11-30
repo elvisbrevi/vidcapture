@@ -79,3 +79,6 @@ reading frames or levels back, not by reading the filter docs.
   per-frame, gated by `enable='between(t,a,b)'`.
 - `xfade` joins two clips; its `offset` is in the output timeline, so compute
   it from the accumulated clip lengths minus the overlaps.
+- `xfade` refuses inputs on different timebases, and `concat` outputs on
+  1/1000000 (AVTB) whatever its inputs use, so a transition after a cut
+  failed. Every clip ends in `settb=AVTB`, so all joins agree.

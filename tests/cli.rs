@@ -689,6 +689,28 @@ fn render_end_to_end_with_every_layer() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A transition after a cut renders: the joined clips keep one timebase.
+#[test]
+fn render_transition_after_a_cut() {
+    let dir = std::env::temp_dir().join("vidcapture_render_e2e_transition_after_cut");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let timeline = dir.join("cuts.json");
+    std::fs::write(
+        &timeline,
+        r##"{"size":"320x180","clips":[{"color":"#000000","length":1},{"color":"#ff0000","length":1},{"color":"#00ff00","length":1,"transition":{"type":"fade","length":0.5}}]}"##,
+    )
+    .unwrap();
+
+    let result = vidcapture(&["render", timeline.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "render should succeed, stderr: {}", stderr);
+    let length = media_length_ms(&dir.join("cuts.mp4"));
+    assert!((2450..=2600).contains(&length), "rendered length {}ms", length);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// --check prints a JSON report naming every problem's path, and fails.
 #[test]
 fn render_check_reports_problems_as_json() {
