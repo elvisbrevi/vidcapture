@@ -234,14 +234,20 @@ fn run_ffmpeg(cmd: std::process::Command, output_path: &Path, verbose: bool) -> 
             platform.missing_filter_message("ass", "libass", "timeline texts")
         );
     }
-    if verbose {
+    // The tail holds the error; the head is the long filtergraph echo. A
+    // crashed ffmpeg logs nothing more, so the status is the only clue.
+    // Progress lines end in `\r` and say nothing about the failure.
+    let lines: Vec<&str> = stderr
+        .split(['\r', '\n'])
+        .filter(|l| !l.trim().is_empty() && !l.starts_with("frame="))
+        .collect();
+    if verbose || lines.is_empty() {
         anyhow::bail!("ffmpeg exited with {}", status);
     }
-    // The tail holds the error; the head is the long filtergraph echo.
-    let tail: Vec<&str> = stderr.lines().rev().take(30).collect();
     anyhow::bail!(
-        "ffmpeg failed:\n{}",
-        tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+        "ffmpeg exited with {}:\n{}",
+        status,
+        lines[lines.len().saturating_sub(30)..].join("\n")
     )
 }
 
@@ -256,4 +262,27 @@ fn temp_path(extension: &str) -> PathBuf {
         nanos,
         extension
     ))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// An ffmpeg that crashes mid-render logs no error of its own: the
+    /// failure must still say how it ended, without the progress lines.
+    #[test]
+    fn a_crash_mid_render_is_reported_with_its_signal() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args([
+            "-c",
+            "printf 'Output #0, mp4\\nframe=  1 fps=0\\rframe=  2 fps=0\\r' >&2; kill -BUS $$",
+        ]);
+
+        let err = run_ffmpeg(cmd, Path::new("never-written.mp4"), false)
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("SIGBUS"), "{}", err);
+        assert!(err.ends_with("Output #0, mp4"), "{}", err);
+    }
 }

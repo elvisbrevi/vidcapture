@@ -135,7 +135,8 @@ pub fn build_render_filter(
     let total = format_seconds(t.duration());
 
     // Each clip becomes [v<i>] and [a<i>], already at the output's size,
-    // frame rate, and audio format.
+    // frame rate, and audio format. Video is on concat's timebase (AVTB), so
+    // xfade can follow a concat: it needs both inputs on the same timebase.
     for (i, clip) in t.clips.iter().enumerate() {
         let length = format_seconds(clip.length);
         let source = match (&clip.input, clip_inputs[i]) {
@@ -157,7 +158,7 @@ pub fn build_render_filter(
             (_, None) => unreachable!("file clips always have an input"),
         };
         parts.push(format!(
-            "{},setsar=1,format=yuv420p{}[v{}]",
+            "{},setsar=1,format=yuv420p{},settb=AVTB[v{}]",
             source,
             zoom_filter(&clip.zoom, w, h),
             i
