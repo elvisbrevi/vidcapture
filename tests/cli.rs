@@ -30,7 +30,7 @@ fn no_subcommand_shows_help() {
     let output = vidcapture(&[]);
     let stderr = String::from_utf8_lossy(&output.stderr);
 
-    assert!(stderr.contains("Usage: vidcapture <COMMAND>"));
+    assert!(stderr.contains("Usage: vidcapture [OPTIONS] <COMMAND>"));
     assert!(stderr.contains("Commands:"));
     assert!(stderr.contains("start"));
     assert!(stderr.contains("help"));
@@ -67,7 +67,7 @@ fn invalid_subcommand_shows_error_and_help() {
 
     assert!(!output.status.success());
     assert!(stderr.contains("unrecognized subcommand 'invalid'"));
-    assert!(stderr.contains("Usage: vidcapture <COMMAND>"));
+    assert!(stderr.contains("Usage: vidcapture [OPTIONS] <COMMAND>"));
     assert!(stderr.contains("For more information, try '--help'."));
 }
 
@@ -635,4 +635,52 @@ fn help_subcommand_describes_the_label_command_and_spec() {
     assert!(stdout.contains("LABEL SPEC"));
     assert!(stdout.contains("position=top|bottom"));
     assert!(stdout.contains("background=<COLOR>"));
+}
+
+/// The last line of stdout under `--json`, parsed.
+fn json_result(output: &Output) -> serde_json::Value {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let line = stdout.lines().last().expect("--json should print a result");
+    serde_json::from_str(line).expect("the result should be JSON")
+}
+
+#[test]
+fn json_reports_the_written_file_and_warnings() {
+    let dir = std::env::temp_dir().join("vidcapture_json_label_past_end");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let source = dir.join("source.mp4");
+    create_test_video(&source, 1);
+    let output = dir.join("labeled.mp4");
+
+    let result = vidcapture(&[
+        "label",
+        source.to_str().unwrap(),
+        "-l", "text=Never seen,from=30s,to=40s",
+        "-o", output.to_str().unwrap(),
+        "--json",
+    ]);
+
+    assert!(result.status.success());
+    let json = json_result(&result);
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["command"], "label");
+    assert_eq!(json["output"], output.to_str().unwrap());
+    assert!(json["warnings"][0].as_str().unwrap().contains("never appears"));
+    // Not a terminal: no color escapes for an agent to strip.
+    assert!(!String::from_utf8_lossy(&result.stderr).contains('\x1b'));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn json_reports_a_failure_with_exit_code_one() {
+    let result = vidcapture(&["cut", "/nonexistent/video.mp4", "--length", "5s", "--json"]);
+
+    assert_eq!(result.status.code(), Some(1));
+    let json = json_result(&result);
+    assert_eq!(json["ok"], false);
+    assert_eq!(json["command"], "cut");
+    assert!(json["error"].as_str().unwrap().contains("Source file not found"));
 }

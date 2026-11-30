@@ -1,43 +1,118 @@
 ---
 name: vidcapture
-description: Use when implementing a vidcapture change or fixing review findings; follow its product contract, module ownership, test seams, and ffmpeg edge cases.
+description: Use when the user wants to record their screen (with system audio and microphone), cut a range out of a video, or put timed text captions on a video, from the command line with the `vidcapture` CLI.
 ---
 
-# Develop vidcapture
+# Use vidcapture
 
-## Change loop
+`vidcapture` records the screen and audio, cuts a precise range out of a
+video, and draws timed text labels onto a video. It shells out to `ffmpeg`.
+Never modifies the source video: `cut` and `label` always write a new file.
 
-1. **Pin down the contract.** For an issue, read `gh issue view <number> --repo elvisbrevi/vidcapture` or the issue text supplied to you; its acceptance criteria define the behavior. Without an issue, use the user's request and relevant `PRD.md` user stories. For a review fix, treat the finding as the contract and trace it to the relevant code and spec. **Done when** every requested behavior or finding has a concrete resolution and way to verify it.
-2. **Trace ownership before editing.** Read relevant terms in `CONTEXT.md` (use its preferred vocabulary; terms under “Avoid” are synonyms to keep out of tests and type names), applicable parts of `PRD.md`, and related `docs/adr/*.md`. Find the owning module and search for an existing helper before adding one. **Done when** each planned change has an owner and any reusable helper is identified.
-3. **Implement one seam at a time.** Add or adapt a focused check that fails for the missing behavior, make the smallest change, and confirm the check passes. Keep orchestration modules delegating work to their owners below. **Done when** every changed behavior has a passing focused check.
-4. **Run the project gates.** Run `cargo test` and `cargo clippy --all-targets`; resolve failures caused by the change. Preserve local formatting by matching the surrounding code: repo-wide `cargo fmt` reformats unrelated files. **Done when** both commands pass and the diff contains no unrelated formatting changes.
-5. **Review the completed diff.** Check standards against `CONTEXT.md`, `PRD.md`, and relevant ADRs; check behavior against issue acceptance criteria, the user's request, or the review finding. Prefer the smallest fix that reuses existing helpers and avoid speculative generality. Resolve every actionable finding, rerun relevant checks, and review the updated diff. **Done when** all requested behavior is accounted for and a final review finds no actionable issues.
+## Map the user's need to a command
 
-## Ownership map
+| The user wants to… | Run |
+| --- | --- |
+| record the screen for a known time | `vidcapture start -d <TIME> -o <DIR> --json` |
+| record until they say stop | `vidcapture start -o <DIR> --json` in the background, stop it later (see below) |
+| record a long session safely in pieces | add `-e <TIME>`: one playable MP4 per interval |
+| keep only part of a video | `vidcapture cut <FILE> --from <TIME> --to <TIME> --json` (or `--length <TIME>`) |
+| trim fast, keyframe precision is fine | add `--fast` to `cut` |
+| caption moments of a video | `vidcapture label <FILE> -l "<SPEC>" [-l "<SPEC>" …] --json` |
 
-- `ffmpeg.rs` owns ffmpeg command construction, process execution (`run_to_completion`), filter strings, and output parsing (`parse_avfoundation_listing`, `parse_device_sources`, `parse_dshow_audio_devices`, `parse_written_length`). `capture.rs`, `cut.rs`, and `label.rs` orchestrate these operations; they do not spawn ffmpeg themselves.
-- Capture is the only per-platform ffmpeg command (ADR 0004). `build_capture_command` takes `CaptureDevices` as data, so test every platform's command on any host by building it with `Screen::Avfoundation`, `Screen::X11`, or `Screen::Gdi`; never gate a command-shape test on the host OS. `detect_capture_devices` is the only code that asks the host. The macOS command with BlackHole and a microphone is pinned by `macos_capture_with_blackhole_and_microphone_keeps_its_command`: keep it passing unchanged.
-- `platform.rs` owns which OS the binary runs on and the user-facing advice that depends on it (`ffmpeg_not_found_message`, `example_font`). Reuse it rather than writing `brew`, `apt`, or a font path into a message.
-- `cli.rs` owns argument parsing and validation, including `parse_label_spec`. Orchestration receives validated values.
-- `output.rs` owns output path resolution and cleanup of partial outputs.
-- Reuse shared helpers: `parse_timespec` handles every time-valued flag and label key; `resolve_start_and_length` handles both cut ranges and label windows; `resolve_derived_output_path` names cut and labeled outputs. Search for these before adding parallel logic.
+Always pass `--json`. Chain commands by feeding the `output` of one result
+into the next (record, then cut, then label).
 
-## Test seams
+## Read the result
 
-- Unit tests live in the tested file's `#[cfg(test)] mod tests`.
-- CLI end-to-end tests live in `tests/cli.rs` and spawn `env!("CARGO_BIN_EXE_vidcapture")`. Reuse its `create_test_video()` fixture, which creates a real video with `ffmpeg -f lavfi`.
-- Tests that change `std::env::current_dir` share process-global state. Guard them with the existing `CWD_LOCK` in `src/output.rs`.
-- Tests run on macOS, Linux, and Windows. A test that drives a POSIX shell is `#[cfg(unix)]`; one that needs real ffmpeg spawns `ffmpeg` itself rather than `sh -c`.
-- For filter escaping changes, follow the rendered-frame procedure below; command-argument assertions alone cannot verify what appears in the video.
+With `--json`, the last line on stdout is one object:
 
-## ffmpeg gotchas
+```json
+{"ok": true, "command": "cut", "output": "talk_cut.mp4", "warnings": []}
+{"ok": false, "command": "cut", "error": "Source file not found: talk.mp4", "warnings": []}
+```
 
-### `drawtext` filter escaping
+- Exit code `0` with `ok: true`: `output` is the file written. For
+  `start -e`, it is a glob (`…_seg*.mp4`) matching every segment.
+- Exit code `1` with `ok: false`: `error` says what went wrong and how to fix
+  it (e.g. the command that installs ffmpeg). Nothing partial is left behind.
+- Exit code `2`: the arguments were invalid. clap's message is on stderr and
+  stdout has no JSON. Fix the arguments; do not retry unchanged.
+- `warnings` are not failures, but tell the user about them: a cut range past
+  the end of the video, a label that never appears, audio that is not
+  recorded.
 
-Filtergraph strings are not verifiable by reading. `escape_filter_value` in `ffmpeg.rs` uses one backslash for `,;[]`, two for `:`, three for `'`, and four for `\\`: ffmpeg parses the filter option in two passes, and each pass consumes one. Keep `expansion=none` in the filter; without it, `drawtext` reads the text a third time, each count increases by one, and `%` also needs escaping.
+Human-readable messages go to stderr; ignore them when you have the JSON.
 
-To verify a changed escape count, render the character onto a fixture with real ffmpeg (`-frames:v 1 -update 1 out.png`) and read the frame back. A unit test of the arguments can pass while the rendered label is missing. A `textfile=` render is not a valid reference for `%` or `\\`, because both sides are expanded the same way and can appear to match while blank. Compare a full-frame render to a reference only for characters consumed by the outer parsing passes.
+## Times
 
-### End-to-end assertion paths
+Every time value takes a timespec: `10s`, `1500ms`, `1.5s`, `2m`, `1h30m10s`,
+or a timestamp `00:01:30.500` / `01:30`. Offsets count from the start of the
+video. To work from the end of a video ("the last 10 seconds"), get its
+length first:
 
-An assertion such as `!stderr.contains("warning")` can match the test's own temporary directory name if that path is echoed in the success output. Name fixture directories after the test case, not after the assertion.
+```
+ffprobe -v error -show_entries format=duration -of csv=p=0 talk.mp4
+```
+
+## Record
+
+`start` records the whole screen plus system audio and microphone, mixed, as
+H.264/AAC MP4 named `vidcapture_<YYYY-MM-DD_HH-MM-SS>.mp4` in `-o` (default:
+the current directory; created if missing; never overwrites).
+
+- With `-d`, it stops by itself. Prefer this whenever the user gives a time.
+- Without `-d`, it records until stopped. You have no keyboard, so start it in
+  the background and stop it with either:
+  - `s` on its stdin: `(… ; echo s) | vidcapture start --json`, or keep a pipe
+    open and write `s` when the user says stop. End of stdin does not stop it.
+  - on macOS/Linux, `kill -INT <pid>` or `kill -TERM <pid>` (the vidcapture
+    pid). Never `kill -9`: the MP4 would be left without its trailer.
+  It then finalizes the file and prints its result.
+- Recording needs a screen-recording permission on macOS and an X11 display
+  on Linux. Warnings before recording say which audio is missing; system
+  audio needs a loopback device (`vidcapture help` prints the setup for this
+  platform). Relay that to the user rather than retrying.
+
+## Cut
+
+`vidcapture cut <FILE> [--from T] (--to T | --length T) [-o PATH] [--fast]`
+
+- `--from` defaults to `0s`. Give exactly one of `--to` and `--length`.
+- Default output: `<name>_cut.mp4` beside the source. `-o` takes a file or a
+  directory.
+- Re-encodes for a frame-accurate start. `--fast` copies streams: near
+  instant, but starts on the nearest keyframe.
+
+## Label
+
+`vidcapture label <FILE> -l "<SPEC>" [-l "<SPEC>" …] [--font PATH] [-o PATH]`
+
+A spec is comma-separated `key=value` pairs; one `-l` per label, all drawn in
+one pass:
+
+| Key | Meaning | Default |
+| --- | --- | --- |
+| `text` | text to draw (**required**) | — |
+| `from` | when it appears | `0s` |
+| `to` / `length` | when it disappears / how long it stays (one is **required**) | — |
+| `position` | `top` or `bottom` | `bottom` |
+| `color` | text color: name or `#RRGGBB`, optional `@alpha` | `white` |
+| `size` | font size in pixels | `32` |
+| `background` | band color behind the text, or `none` | `black@0.5` |
+
+Write a literal comma in `text` as `\,`. Default output:
+`<name>_labeled.mp4`. If it fails because ffmpeg lacks `drawtext` or a font,
+the error says what to install or which `--font` to pass.
+
+## Example: "record 30 seconds and caption the first 5"
+
+```
+vidcapture start -d 30s -o ./rec --json
+# → {"ok":true,"output":"./rec/vidcapture_2026-11-30_10-00-00.mp4",…}
+vidcapture label ./rec/vidcapture_2026-11-30_10-00-00.mp4 \
+    -l "text=Intro,to=5s,position=top" --json
+# → {"ok":true,"output":"./rec/vidcapture_2026-11-30_10-00-00_labeled.mp4",…}
+```
+
+Tell the user the final `output` path and any `warnings`.

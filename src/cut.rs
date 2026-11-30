@@ -15,7 +15,7 @@ use crate::{output, terminal};
 /// reported to the user as a short cut.
 const SHORT_CUT_TOLERANCE: Duration = Duration::from_millis(250);
 
-pub fn run(args: CutArgs) -> anyhow::Result<()> {
+pub fn run(args: CutArgs) -> anyhow::Result<std::path::PathBuf> {
     if !args.source.exists() {
         anyhow::bail!("Source file not found: {}", args.source.display());
     }
@@ -63,6 +63,6 @@ pub fn run(args: CutArgs) -> anyhow::Result<()> {
     }
 
     terminal::print_cut_saved(&output_path);
-    Ok(())
+    Ok(output_path)
 }
 
