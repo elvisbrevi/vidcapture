@@ -1,6 +1,6 @@
 # vidcapture
 
-CLI screen and audio recorder for macOS, Linux, and Windows. Captures full screen + system audio + microphone via ffmpeg, with timed and interval-based recording modes. It also cuts a range out of an existing video file, and draws timed text labels onto one.
+CLI screen and audio recorder for macOS, Linux, and Windows. Captures full screen + system audio + microphone via ffmpeg, with timed and interval-based recording modes. It also cuts a range out of an existing video file, draws timed text labels onto one, and renders trailers (clips, animated text, bars, music, sound effects, zoom) from a JSON timeline.
 
 ## Language
 
@@ -59,6 +59,22 @@ _Avoid_: descriptor, definition, config
 **Label background**:
 The colored band drawn behind a label's text so the text stays readable over the footage. Drawn by default; `background=none` is how a label spec asks for text with no band behind it.
 _Avoid_: box, banner, highlight, fill
+
+**Timeline**:
+The JSON document `vidcapture render` reads: an ordered list of clips plus text, bars, audio layers, and effects placed in time. One `vidcapture render` invocation renders one timeline to one MP4. Times on text, bars, effects, and audio layers are measured from the start of the rendered video; a clip's `from`/`to` pick the part of its source it plays.
+_Avoid_: project, composition, EDL, script
+
+**Clip**:
+One entry in a timeline's `clips`: part of a video, an image, or a solid color card, played for its length. Clips play in order; a transition overlaps a clip with the one before it.
+_Avoid_: shot, scene, segment (a segment is interval mode's)
+
+**Audio layer**:
+One entry in a timeline's `audio`: a music or sound file, or a built-in sound effect, placed at a time on the timeline. A ducked audio layer gets quieter whenever any other sound plays.
+_Avoid_: track, stem, channel
+
+**Zoom keyframe**:
+One move of a clip's zoom: when it starts, how long it takes, and the scale and center it reaches. Keyframes are measured from the start of their clip and never overlap.
+_Avoid_: camera move, pan point
 
 **Timespec**:
 A user-supplied point in time or span of time, accepted anywhere the CLI takes a time value. Two notations: unit-suffixed (`10s`, `1500ms`, `1h30m`, `1.5s`) and timestamp (`00:01:30.500`). Resolved to millisecond precision.

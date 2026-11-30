@@ -1,11 +1,15 @@
 mod capture;
 mod cli;
+mod compose;
 mod cut;
 mod ffmpeg;
 mod label;
 mod output;
 mod platform;
+mod render;
 mod terminal;
+mod timeline;
+mod zoom;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -24,9 +28,11 @@ fn main() {
     let args = Args::parse();
 
     let (name, result) = match args.command {
-        Command::Start(start_args) => ("start", run_capture(start_args)),
-        Command::Cut(cut_args) => ("cut", cut::run(cut_args)),
-        Command::Label(label_args) => ("label", label::run(label_args)),
+        Command::Start(start_args) => ("start", run_capture(start_args).map(Some)),
+        Command::Cut(cut_args) => ("cut", cut::run(cut_args).map(Some)),
+        Command::Label(label_args) => ("label", label::run(label_args).map(Some)),
+        Command::Render(render_args) => ("render", render::run(render_args)),
+        Command::Zoom(zoom_args) => ("zoom", render::run_zoom(zoom_args).map(|_| None)),
         Command::Help => {
             terminal::print_help();
             return;
@@ -48,14 +54,14 @@ fn main() {
 /// human messages on stderr.
 fn json_result(
     command: &str,
-    result: &anyhow::Result<PathBuf>,
+    result: &anyhow::Result<Option<PathBuf>>,
     warnings: Vec<String>,
 ) -> serde_json::Value {
     match result {
         Ok(output) => serde_json::json!({
             "ok": true,
             "command": command,
-            "output": output.to_string_lossy(),
+            "output": output.as_ref().map(|p| p.to_string_lossy()),
             "warnings": warnings,
         }),
         Err(e) => serde_json::json!({

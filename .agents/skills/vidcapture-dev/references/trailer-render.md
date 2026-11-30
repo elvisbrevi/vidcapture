@@ -1,0 +1,81 @@
+# Trailer and timeline rendering: ffmpeg notes
+
+Read this before working on timeline rendering (a `render` command, music and
+sound-effect layers, ducking, styled or animated text, bars, zoom keyframes,
+transitions). Each note below was checked by rendering with ffmpeg 6.1 and
+reading frames or levels back, not by reading the filter docs.
+
+## Shape (ADR 0005)
+
+- The agent writes one declarative timeline JSON; `compose.rs` compiles it to
+  a single ffmpeg command. Clips play in order; text, bars, effects, and
+  audio layers are placed on the rendered video's clock. Every time value is
+  a timespec or a number of seconds.
+- Validation collects every problem as an `Issue` (code, JSON path, hint);
+  `--check` prints them as JSON. When a clip is broken the video's length is
+  unknown, so the end-of-video checks are skipped rather than reported for
+  every window.
+- Agents get named presets (`hero`, `lower-third`, `pop`, `typewriter`)
+  instead of ASS tags or ffmpeg expressions: fewer fields, fewer invalid specs.
+- Timeline text is ASS (libass); `label` keeps `drawtext` (ADR 0003).
+
+## Zoom and pan
+
+- `crop`'s `w` and `h` are evaluated once at configuration. A zoom written as
+  `crop=w='iw/z(t)':...` renders a static frame. Scale per frame instead, then
+  crop to a fixed size:
+  `scale=w='trunc(W*Z/2)*2':h='trunc(H*Z/2)*2':eval=frame,crop=W:H:X:Y`.
+- After a per-frame `scale`, `crop` still sees the first frame's `iw`/`ih`.
+  Compute the crop offset from the same zoom expression
+  (`X='(W*Z-W)/2'`), not from `iw`, or the zoom anchors to the top-left corner.
+- `zoompan=z='<expr of in_time>':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s=WxH:fps=F`
+  gives the same frames as the scale+crop route. Use `in_time`, not `t`, and
+  `d=1` so each input frame yields one output frame.
+- `cropdetect` cannot find small activity: it keeps a row or column only when
+  its average passes the limit, so a cursor in a white frame is never found.
+  Auto-zoom reads raw 160x90 difference frames and finds the box itself.
+- Easing lives in the expression: smootherstep of `p=clip((t-a)/(b-a),0,1)` is
+  `p*p*p*(p*(6*p-15)+10)`.
+- Verify a zoom by rendering the same frame through a static
+  `scale=...,crop=...` reference and comparing; a command-argument test cannot
+  show the anchoring bug above.
+
+## Audio layers
+
+- Place a sound at a time by concatenating `anullsrc=...:d=<start>` before it.
+  `adelay` right after a generated source (`aevalsrc`, `sine`) let the start
+  of the sound through undelayed in ffmpeg 6.1, though it delayed a file
+  input correctly. Check placement with `silencedetect=n=-50dB:d=0.05`.
+- Mix layers with `amix=inputs=N:duration=first:normalize=0`. The default
+  `normalize=1` divides every input's volume by the input count, so adding a
+  sound effect makes the music quieter everywhere.
+- Ducking is `sidechaincompress` with the music as the first input and the
+  key (voice or effects, via `asplit` when the key is also mixed in) as the
+  second. `threshold=0.05:ratio=8:attack=5:release=200` dropped a test tone by
+  about 10 dB under a whoosh. Check ducking by measuring `volumedetect` on short
+  windows before, during, and after the key.
+- Bundled sound effects can be synthesised (`anoisesrc` + `highpass` + `afade`
+  for a whoosh, `sine` with a fast `afade` for a hit), which avoids shipping
+  third-party audio and its licences.
+
+## Text
+
+- The `ass` filter (libass) handles styled and animated text: styles carry
+  font, size, colours, outline, shadow, alignment; inline tags animate
+  (`\fad`, `\t(...)` for scale/colour/rotation over time, `\move`, `\k` for
+  per-letter reveal). Generate the `.ass` file into a temp path and clean it up
+  with the output's partial-file handling.
+- ASS colours are `&HAABBGGRR` (alpha first, blue before red, alpha 00 is
+  opaque): convert from `#RRGGBB` in one tested helper.
+- Like `drawtext`, `ass` needs a build with libass. Diagnose its absence the way
+  `diagnose_drawtext_failure` does, with platform advice from `platform.rs`.
+- Gradients inside text, real motion blur, and 3D are out of ffmpeg's reach:
+  render them to an image or alpha clip and `overlay` it.
+
+## Bars and transitions
+
+- `drawbox` evaluates `x`, `y`, `w`, `h` once, like `crop`: a box cannot move.
+  Bars are a `color` source overlaid with `overlay`, whose `x`/`y` are
+  per-frame, gated by `enable='between(t,a,b)'`.
+- `xfade` joins two clips; its `offset` is in the output timeline, so compute
+  it from the accumulated clip lengths minus the overlaps.

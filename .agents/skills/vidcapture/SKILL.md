@@ -19,6 +19,7 @@ Never modifies the source video: `cut` and `label` always write a new file.
 | keep only part of a video | `vidcapture cut <FILE> --from <TIME> --to <TIME> --json` (or `--length <TIME>`) |
 | trim fast, keyframe precision is fine | add `--fast` to `cut` |
 | caption moments of a video | `vidcapture label <FILE> -l "<SPEC>" [-l "<SPEC>" …] --json` |
+| make a trailer, teaser, or promo | `vidcapture render <TIMELINE.json> --json`: follow the `vidcapture-trailer` skill |
 
 Always pass `--json`. Chain commands by feeding the `output` of one result
 into the next (record, then cut, then label).

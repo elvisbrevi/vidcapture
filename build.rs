@@ -1,6 +1,5 @@
-//! Best-effort side effect of `cargo install`: install the usage skill, which
-//! teaches Claude Code, Codex, and OpenCode to drive vidcapture, without a
-//! second manual step.
+//! Best-effort side effect of `cargo install`: install the project's portable
+//! skills for Claude Code, Codex, and OpenCode without a second manual step.
 //!
 //! Gated to release builds (what `cargo install` and `cargo build --release`
 //! use) so the debug edit-compile-test loop stays free of filesystem side
@@ -11,12 +10,18 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-const SKILL_SOURCE: &str = ".agents/skills/vidcapture/SKILL.md";
-const SKILL_TARGET_DIR: &str = "skills/vidcapture";
+/// Skill files, relative to `.agents/` in the repo and to `~/.agents/` and
+/// `~/.claude/` once installed.
+const SKILL_FILES: &[&str] = &[
+    "skills/vidcapture/SKILL.md",
+    "skills/vidcapture-trailer/SKILL.md",
+];
 
 fn main() {
     println!("cargo:rerun-if-env-changed=VIDCAPTURE_SKIP_SKILL_INSTALL");
-    println!("cargo:rerun-if-changed={SKILL_SOURCE}");
+    for file in SKILL_FILES {
+        println!("cargo:rerun-if-changed=.agents/{file}");
+    }
 
     if env::var_os("VIDCAPTURE_SKIP_SKILL_INSTALL").is_some() {
         return;
@@ -31,32 +36,25 @@ fn main() {
     let Ok(manifest_dir) = env::var("CARGO_MANIFEST_DIR") else {
         return;
     };
-    let Ok(contents) = fs::read(PathBuf::from(manifest_dir).join(SKILL_SOURCE)) else {
-        return;
-    };
-
     let home = PathBuf::from(home);
-    let targets = [
-        home.join(".agents").join(SKILL_TARGET_DIR).join("SKILL.md"),
-        home.join(".claude").join(SKILL_TARGET_DIR).join("SKILL.md"),
-    ];
-
-    for target in targets {
-        if fs::read(&target).map(|existing| existing == contents).unwrap_or(false) {
+    for file in SKILL_FILES {
+        let Ok(contents) = fs::read(PathBuf::from(&manifest_dir).join(".agents").join(file)) else {
             continue;
-        }
+        };
+        for target in [home.join(".agents").join(file), home.join(".claude").join(file)] {
+            if fs::read(&target).map(|existing| existing == contents).unwrap_or(false) {
+                continue;
+            }
 
-        let installed = target
-            .parent()
-            .map(fs::create_dir_all)
-            .transpose()
-            .and_then(|_| fs::write(&target, &contents));
+            let installed = target
+                .parent()
+                .map(fs::create_dir_all)
+                .transpose()
+                .and_then(|_| fs::write(&target, &contents));
 
-        if installed.is_ok() {
-            println!(
-                "cargo:warning=Installed the vidcapture skill to {}",
-                target.display()
-            );
+            if installed.is_ok() {
+                println!("cargo:warning=Installed {} to {}", file, target.display());
+            }
         }
     }
 }

@@ -1,8 +1,8 @@
 [package]
 name = "vidcapture"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
-description = "Cross-platform CLI to record screen and audio, cut videos precisely, and add timed text labels with ffmpeg."
+description = "Cross-platform CLI to record screen and audio, cut videos precisely, add timed labels, and render trailers from a JSON timeline, with ffmpeg."
 license = "MIT"
 repository = "https://github.com/elvisbrevi/vidcapture"
 homepage = "https://vidcapture.elvisbrevi.cl"
@@ -17,7 +17,8 @@ anyhow = "1"
 chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
-serde_json = "1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 tracing = "0.1"
 tracing-subscriber = "0.3"
 

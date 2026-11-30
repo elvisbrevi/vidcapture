@@ -1,6 +1,6 @@
 ---
 name: vidcapture-dev
-description: Use when implementing a vidcapture change or fixing review findings; follow its product contract, module ownership, test seams, and ffmpeg edge cases.
+description: Use when implementing a vidcapture change or fixing review findings, including the trailer/timeline render work (audio layers, ducking, animated text, bars, zoom, transitions); follow its product contract, module ownership, test seams, and ffmpeg edge cases.
 ---
 
 # Develop vidcapture
@@ -21,6 +21,7 @@ description: Use when implementing a vidcapture change or fixing review findings
 - `cli.rs` owns argument parsing and validation, including `parse_label_spec`. Orchestration receives validated values.
 - `output.rs` owns output path resolution and cleanup of partial outputs.
 - `main.rs` prints the `--json` result: each command returns the path it wrote, and warnings must go through `terminal::print_warning` so they reach that result. `terminal.rs` owns how a capture is stopped (`s` key, `s` on piped stdin, SIGINT/SIGTERM). The usage skill agents install is `.agents/skills/vidcapture/SKILL.md`: update it when a command, flag, or the result shape changes.
+- Trailers (ADR 0005): `timeline.rs` owns the timeline JSON, its validation into `Issue`s (code, JSON path, hint), and `timeline.schema.json`, which `render --schema` prints; add a field to the spec struct, the schema, and the README together. `compose.rs` compiles a validated `Timeline` into the render command and the ASS document, as pure functions. `zoom.rs` owns auto-zoom: the activity command, reading its frames, and turning them into keyframes. `render.rs` orchestrates `render` and `zoom`. The trailer skill agents install is `.agents/skills/vidcapture-trailer/SKILL.md`; keep its recipes in step with the presets and fields.
 - Reuse shared helpers: `parse_timespec` handles every time-valued flag and label key; `resolve_start_and_length` handles both cut ranges and label windows; `resolve_derived_output_path` names cut and labeled outputs. Search for these before adding parallel logic.
 
 ## Test seams
@@ -32,6 +33,8 @@ description: Use when implementing a vidcapture change or fixing review findings
 - For filter escaping changes, follow the rendered-frame procedure below; command-argument assertions alone cannot verify what appears in the video.
 
 ## ffmpeg gotchas
+
+For timeline rendering (trailers: audio layers, ducking, ASS text, bars, zoom keyframes, transitions), read `references/trailer-render.md` first. It records filter behaviour that only shows up in rendered output, such as `crop` evaluating its size once.
 
 ### `drawtext` filter escaping
 

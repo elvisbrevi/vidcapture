@@ -277,6 +277,7 @@ No new dependency is introduced by the cut feature; in particular, `ffprobe` is 
 - **label module**: Unit tests for the ffmpeg-build diagnostics. Unit tests for label spec parsing (every key, the defaults, comma and backslash escaping, and each rejection) live with the parser in the cli module, and tests for the `drawtext` chain with the builder in the ffmpeg module. Integration tests labeling a tiny fixture video end to end, including the unreachable-label warning and the source being left untouched.
 - **capture module**: Integration tests with mocked ffmpeg interface — verify start/stop/interval orchestration. The Windows stop (`q` on stdin) is tested against real ffmpeg on every platform, since only a decodable result proves the trailer was written.
 - **platform-specific capture**: The capture command for each platform is unit tested on any host, since the builder takes the platform's devices as data. The macOS command with BlackHole and a microphone is pinned argument for argument. The PulseAudio and DirectShow listing parsers are tested against captured ffmpeg output.
+- **timeline, compose, zoom modules** (render): unit tests for validation (every problem reported at once, with its JSON path), the filtergraph pieces (joins, ducking, zoom expressions), the ASS document (escaping, colors, typewriter events), and the auto-zoom planner. Integration tests render a timeline using every layer kind, check `--check`'s JSON, and follow a moving square with `zoom`. Filter behaviour is verified by rendering and reading frames and levels back, as for labels.
 - **terminal module**: Manual/integration testing — raw mode behavior is hard to unit test.
 
 Priority: timespec parsing, ffmpeg command building, and output path resolution should have thorough unit tests.
@@ -287,9 +288,9 @@ Priority: timespec parsing, ffmpeg command building, and output path resolution 
 - Recording system audio on macOS or Windows without a loopback device (native ScreenCaptureKit / WASAPI capture; see ADR 0004).
 - GUI interface.
 - Extracting more than one cut range per invocation.
-- Concatenating, re-ordering, or otherwise joining videos.
+- Concatenating, re-ordering, or otherwise joining videos with `cut` or `label` (`render` does this from a timeline; see ADR 0005).
 - Video filters, scaling, or codec/quality selection on cuts (always H.264 + AAC).
-- Anything drawn on a video other than a timed text label: images, logos, shapes, blurs, or a progress bar.
+- Anything `label` draws other than a timed text label (`render` adds animated text, bars, and effects from a timeline). Image overlays (logos) and progress bars are out of scope for both.
 - Per-label horizontal placement, alignment, fonts, or animation — a label is centred, static, and drawn in one font per pass.
 - Editing or removing a label once it is burned in. Labels are drawn into the pixels; re-labeling means going back to the source video.
 - Cutting in place (a cut never modifies its source).

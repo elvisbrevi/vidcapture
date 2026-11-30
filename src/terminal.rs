@@ -241,9 +241,11 @@ pub fn format_help_for(platform: Platform) -> String {
     help.push_str("    start    Start capturing screen and audio\n");
     help.push_str("    cut      Cut a range out of an existing video file\n");
     help.push_str("    label    Draw timed text labels onto an existing video file\n");
+    help.push_str("    render   Render a trailer from a timeline JSON file\n");
+    help.push_str("    zoom     Print zoom keyframes that follow the activity in a video\n");
     help.push_str("    help     Show this help message with setup instructions\n\n");
     help.push_str("GLOBAL FLAGS:\n");
-    help.push_str("        --json               Print the result of start, cut, or label as one JSON object on stdout:\n");
+    help.push_str("        --json               Print the result of a command as one JSON object on stdout:\n");
     help.push_str("                             {\"ok\", \"command\", \"output\" or \"error\", \"warnings\"}.\n\n");
 
     help.push_str("FLAGS (start):\n");
@@ -284,6 +286,20 @@ pub fn format_help_for(platform: Platform) -> String {
     help.push_str("                             Default: <source>_labeled.mp4 beside the source.\n");
     help.push_str("    -v, --verbose            Show ffmpeg output.\n");
     help.push_str("    label re-encodes the video and never touches the source video.\n\n");
+
+    help.push_str("FLAGS (render):\n");
+    help.push_str("    <TIMELINE>               Timeline JSON: clips, text, bars, audio, effects.\n");
+    help.push_str("        --check              Validate only; print a JSON report of every problem.\n");
+    help.push_str("        --preview            Fast 360p render plus a contact sheet of frames.\n");
+    help.push_str("        --schema             Print the timeline's JSON Schema (every field).\n");
+    help.push_str("    -o, --output <PATH>      Output file or directory.\n");
+    help.push_str("                             Default: <timeline>.mp4 beside the timeline.\n");
+    help.push_str("    -v, --verbose            Show ffmpeg output.\n");
+    help.push_str("    Text needs an ffmpeg with libass; everything else needs only ffmpeg.\n\n");
+
+    help.push_str("FLAGS (zoom):\n");
+    help.push_str("    <SOURCE>                 Video to follow. Prints keyframes for a clip's \"zoom\".\n");
+    help.push_str("    -f, --from / -t, --to / -l, --length   Range, as on cut (default: all).\n\n");
 
     help.push_str("LABEL SPEC:\n");
     help.push_str("    A comma-separated list of key=value pairs describing one label:\n");
@@ -350,6 +366,11 @@ pub fn format_help_for(platform: Platform) -> String {
     help.push('\n');
     help.push_str("    # A label with no band behind it:\n");
     help.push_str("    vidcapture label talk.mp4 -l \"text=Plain,to=10s,background=none\"\n");
+    help.push('\n');
+    help.push_str("    # A trailer: check the timeline, preview it, then render it:\n");
+    help.push_str("    vidcapture render trailer.json --check\n");
+    help.push_str("    vidcapture render trailer.json --preview\n");
+    help.push_str("    vidcapture render trailer.json\n");
 
     help
 }

@@ -1,0 +1,259 @@
+//! Render orchestration: reads a timeline, validates it, works out auto-zoom,
+//! writes the text document, and runs the one ffmpeg pass that renders it.
+//! Also `zoom`, which prints the auto-zoom keyframes for a video.
+//!
+//! `--check` and validation failures speak JSON on stdout, so an agent can
+//! read every problem and fix its own timeline.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::cli::{RenderArgs, ZoomArgs};
+use crate::compose::{self, Quality};
+use crate::ffmpeg;
+use crate::platform::Platform;
+use crate::timeline::{self, ClipInput, Issue, Timeline};
+use crate::{output, terminal, zoom};
+
+/// Frames in a preview's contact sheet.
+const SHEET_COLUMNS: u32 = 4;
+const SHEET_ROWS: u32 = 2;
+
+/// The rendered video's path; `None` for `--schema` and `--check`.
+pub fn run(args: RenderArgs) -> anyhow::Result<Option<PathBuf>> {
+    if args.schema {
+        println!("{}", timeline::SCHEMA);
+        return Ok(None);
+    }
+    let path = args
+        .timeline
+        .expect("clap requires a timeline unless --schema");
+    let json = std::fs::read_to_string(&path)
+        .map_err(|e| anyhow::anyhow!("Cannot read timeline {}: {}", path.display(), e))?;
+    let base_dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+
+    let resolved = timeline::parse(&json)
+        .map_err(|issue| vec![issue])
+        .and_then(|spec| timeline::resolve(spec, &base_dir, &ffmpeg::probe_media));
+
+    if args.check {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&check_report(&resolved)).expect("report is JSON")
+        );
+        if let Err(issues) = &resolved {
+            anyhow::bail!("timeline has {} problem(s)", issues.len());
+        }
+        return Ok(None);
+    }
+
+    let mut timeline = resolved.map_err(|issues| {
+        let lines: Vec<String> = issues
+            .iter()
+            .map(|i| format!("  {}: {} {}", i.path, i.message, i.hint))
+            .collect();
+        anyhow::anyhow!(
+            "timeline has {} problem(s):\n{}",
+            issues.len(),
+            lines.join("\n")
+        )
+    })?;
+
+    resolve_auto_zoom(&mut timeline, args.verbose)?;
+
+    let quality = if args.preview {
+        Quality::Preview
+    } else {
+        Quality::Final
+    };
+    let output_path =
+        output::resolve_render_output_path(&path, args.output.as_deref(), args.preview)?;
+
+    let ass_path = (!timeline.texts.is_empty()).then(|| temp_path("ass"));
+    if let Some(ass) = &ass_path {
+        std::fs::write(ass, compose::build_ass(&timeline))?;
+    }
+    let result = run_ffmpeg(
+        compose::build_render_command(&timeline, ass_path.as_deref(), &output_path, quality),
+        &output_path,
+        args.verbose,
+    );
+    if let Some(ass) = &ass_path {
+        let _ = std::fs::remove_file(ass);
+    }
+    result?;
+
+    let seconds = timeline.duration().as_secs_f64();
+    eprintln!("Rendered {:.1}s to {}", seconds, output_path.display());
+
+    if args.preview {
+        let sheet = output_path.with_extension("png");
+        let sheet = output::avoid_collision(&sheet);
+        run_ffmpeg(
+            build_sheet_command(&output_path, &sheet, timeline.duration()),
+            &sheet,
+            args.verbose,
+        )?;
+        eprintln!("Contact sheet saved to {}", sheet.display());
+    }
+    Ok(Some(output_path))
+}
+
+pub fn run_zoom(args: ZoomArgs) -> anyhow::Result<()> {
+    if !args.source.is_file() {
+        anyhow::bail!("Source file not found: {}", args.source.display());
+    }
+    let info = ffmpeg::probe_media(&args.source).map_err(anyhow::Error::msg)?;
+    if info.duration.is_none() && args.to.is_none() && args.length.is_none() {
+        anyhow::bail!(
+            "{} does not report its length; give --to or --length",
+            args.source.display()
+        );
+    }
+    let range = args
+        .validate_range(info.duration.unwrap_or(Duration::MAX))
+        .map_err(anyhow::Error::msg)?;
+    let keys = follow_activity(&args.source, range.start, range.length, args.verbose)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&zoom::keys_to_json(&keys)).expect("keys are JSON")
+    );
+    Ok(())
+}
+
+/// The `--check` report: what will be rendered, or every problem found.
+fn check_report(resolved: &Result<Timeline, Vec<Issue>>) -> serde_json::Value {
+    match resolved {
+        Ok(t) => serde_json::json!({
+            "ok": true,
+            "duration": format!("{}s", ffmpeg::format_seconds(t.duration())),
+            "size": format!("{}x{}", t.width, t.height),
+            "fps": t.fps,
+            "clips": t.clips.iter().map(|c| serde_json::json!({
+                "length": format!("{}s", ffmpeg::format_seconds(c.length)),
+                "zoom": if c.auto_zoom { serde_json::json!("auto") } else { serde_json::json!(c.zoom.len()) },
+            })).collect::<Vec<_>>(),
+            "text": t.texts.len(),
+            "bars": t.bars.len(),
+            "audio": t.audio.len(),
+            "effects": t.effects.len(),
+        }),
+        Err(issues) => serde_json::json!({
+            "ok": false,
+            "errors": issues.iter().map(Issue::to_json).collect::<Vec<_>>(),
+        }),
+    }
+}
+
+/// Replace every `"zoom": "auto"` with keyframes that follow the footage.
+fn resolve_auto_zoom(timeline: &mut Timeline, verbose: bool) -> anyhow::Result<()> {
+    for (i, clip) in timeline.clips.iter_mut().enumerate() {
+        if !clip.auto_zoom {
+            continue;
+        }
+        match &clip.input {
+            ClipInput::Video {
+                path, start, size, ..
+            } => {
+                clip.zoom = follow_activity(path, *start, clip.length, verbose)?;
+                if let Some(size) = size {
+                    let frame = (timeline.width, timeline.height);
+                    zoom::fit_to_frame(&mut clip.zoom, *size, frame, clip.fit);
+                }
+                eprintln!(
+                    "clips[{}]: auto-zoom found {} keyframe(s)",
+                    i,
+                    clip.zoom.len()
+                );
+            }
+            _ => terminal::print_warning(&format!(
+                "clips[{}]: \"zoom\": \"auto\" follows activity in a video; this clip has none",
+                i
+            )),
+        }
+    }
+    Ok(())
+}
+
+fn follow_activity(
+    source: &Path,
+    start: Duration,
+    length: Duration,
+    verbose: bool,
+) -> anyhow::Result<Vec<timeline::ZoomKey>> {
+    let raw = temp_path("gray");
+    let ran = run_ffmpeg(
+        zoom::build_activity_command(source, start, length, &raw),
+        &raw,
+        verbose,
+    );
+    let bytes = ran.and_then(|_| Ok(std::fs::read(&raw)?));
+    let _ = std::fs::remove_file(&raw);
+    Ok(zoom::plan(
+        &zoom::read_activity(&bytes?),
+        length.as_secs_f64(),
+    ))
+}
+
+/// `columns x rows` evenly spaced frames of `video`, tiled into one image.
+fn build_sheet_command(video: &Path, sheet: &Path, length: Duration) -> std::process::Command {
+    let frames = SHEET_COLUMNS * SHEET_ROWS;
+    let mut cmd = std::process::Command::new("ffmpeg");
+    cmd.args(["-y", "-hide_banner"]).arg("-i").arg(video);
+    cmd.arg("-vf").arg(format!(
+        "fps={}/{:.3},scale=320:-2,tile={}x{}",
+        frames,
+        length.as_secs_f64().max(0.1),
+        SHEET_COLUMNS,
+        SHEET_ROWS
+    ));
+    cmd.args(["-frames:v", "1", "-update", "1"]).arg(sheet);
+    cmd
+}
+
+/// Run one ffmpeg pass, removing `output` and explaining the failure if it fails.
+fn run_ffmpeg(cmd: std::process::Command, output_path: &Path, verbose: bool) -> anyhow::Result<()> {
+    let platform = Platform::current();
+    let (status, stderr) = match ffmpeg::run_to_completion(cmd, verbose) {
+        Ok(run) => run,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::bail!("{}", platform.ffmpeg_not_found_message())
+        }
+        Err(e) => {
+            output::remove_partial_output(output_path);
+            return Err(e.into());
+        }
+    };
+    if status.success() {
+        return Ok(());
+    }
+    output::remove_partial_output(output_path);
+    if stderr.contains("No such filter: 'ass'") {
+        anyhow::bail!(
+            "{}",
+            platform.missing_filter_message("ass", "libass", "timeline texts")
+        );
+    }
+    if verbose {
+        anyhow::bail!("ffmpeg exited with {}", status);
+    }
+    // The tail holds the error; the head is the long filtergraph echo.
+    let tail: Vec<&str> = stderr.lines().rev().take(30).collect();
+    anyhow::bail!(
+        "ffmpeg failed:\n{}",
+        tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+    )
+}
+
+/// A unique path in the system temp directory.
+fn temp_path(extension: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    std::env::temp_dir().join(format!(
+        "vidcapture-{}-{}.{}",
+        std::process::id(),
+        nanos,
+        extension
+    ))
+}
