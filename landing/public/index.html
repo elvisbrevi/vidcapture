@@ -271,7 +271,7 @@
       <article>
         <h3><code>--json</code> results</h3>
         <p>
-          Every command prints one object on stdout:
+          <code>start</code>, <code>cut</code>, <code>label</code>, <code>render</code> and <code>zoom</code> print one object on stdout:
           <code>{"ok": true, "output": "talk_cut.mp4", "warnings": []}</code>,
           or <code>"ok": false</code> with the error and exit code 1.
         </p>
@@ -336,8 +336,8 @@
         requirement: <code>brew install ffmpeg</code>,
         <code>sudo apt install ffmpeg</code>, or
         <code>winget install Gyan.FFmpeg</code>. On macOS, <code>label</code>
-        and <code>render</code>'s text need the <code>drawtext</code> filter
-        and libass:
+        needs the <code>drawtext</code> filter and <code>render</code>'s text
+        needs libass:
         <code>brew install ffmpeg-full</code>, then
         <code>export PATH="$(brew --prefix ffmpeg-full)/bin:$PATH"</code>.
       </li>

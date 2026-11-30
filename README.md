@@ -233,7 +233,7 @@ are in `vidcapture help`.
 vidcapture is built to be driven by an agent from a user's request ("record
 30 seconds and caption the intro"):
 
-- **`--json`** on every command prints one result object on stdout:
+- **`--json`** on `start`, `cut`, `label`, `render`, and `zoom` prints one result object on stdout:
   `{"ok": true, "command": "cut", "output": "talk_cut.mp4", "warnings": []}`,
   or `{"ok": false, ..., "error": "..."}` with exit code 1. Usage errors exit 2.
 - **Stop without a keyboard** — write `s` to `start`'s stdin, or on macOS and
