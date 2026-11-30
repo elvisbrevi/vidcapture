@@ -13,6 +13,10 @@ use std::time::Duration;
 pub struct Args {
     #[command(subcommand)]
     pub command: Command,
+
+    /// Print the result as one JSON object on stdout (for scripts and agents)
+    #[arg(long, global = true)]
+    pub json: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -558,7 +562,7 @@ mod tests {
     #[test]
     fn usage_names_the_command_without_the_windows_exe_suffix() {
         let top = Args::try_parse_from(["vidcapture.exe"]).unwrap_err().render().to_string();
-        assert!(top.contains("Usage: vidcapture <COMMAND>"), "got: {}", top);
+        assert!(top.contains("Usage: vidcapture [OPTIONS] <COMMAND>"), "got: {}", top);
 
         let start = Args::try_parse_from(["vidcapture.exe", "start", "--help"])
             .unwrap_err()

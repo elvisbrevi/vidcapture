@@ -1,5 +1,6 @@
-//! Best-effort side effect of `cargo install`: install the project's portable
-//! skill for Claude Code, Codex, and OpenCode without a second manual step.
+//! Best-effort side effect of `cargo install`: install the usage skill, which
+//! teaches Claude Code, Codex, and OpenCode to drive vidcapture, without a
+//! second manual step.
 //!
 //! Gated to release builds (what `cargo install` and `cargo build --release`
 //! use) so the debug edit-compile-test loop stays free of filesystem side

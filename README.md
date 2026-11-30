@@ -151,18 +151,29 @@ into the pixels, so re-labeling means going back to the source.
 Every flag, the full timespec grammar, and your platform's setup instructions
 are in `vidcapture help`.
 
-## Agent skill
+## For AI agents
 
-This repo ships a portable `vidcapture` development skill at
-`.agents/skills/vidcapture/SKILL.md`. [Codex](https://openai.com/codex/)
-and [OpenCode](https://opencode.ai/) discover it from `.agents/skills/`;
-[Claude Code](https://claude.com/claude-code) uses the compatibility path
-`.claude/skills/vidcapture/`, which points to the same source.
+vidcapture is built to be driven by an agent from a user's request ("record
+30 seconds and caption the intro"):
 
-A release build (`cargo install`, `cargo build --release`) installs the skill
-to `~/.agents/skills/vidcapture/` and `~/.claude/skills/vidcapture/`. Debug
-builds do not install it. Set `VIDCAPTURE_SKIP_SKILL_INSTALL=1` to skip the
-installation. See `build.rs`.
+- **`--json`** on any command prints one result object on stdout:
+  `{"ok": true, "command": "cut", "output": "talk_cut.mp4", "warnings": []}`,
+  or `{"ok": false, ..., "error": "..."}` with exit code 1. Usage errors exit 2.
+- **Stop without a keyboard** — write `s` to `start`'s stdin, or on macOS and
+  Linux send it `SIGINT`/`SIGTERM`. Either way ffmpeg finalizes a playable MP4
+  and the result is printed.
+- **Plain output** — outside a terminal there are no colors and no live
+  status line.
+- **Usage skill** — [`.agents/skills/vidcapture/SKILL.md`](.agents/skills/vidcapture/SKILL.md)
+  teaches an agent which command fits which need and how to read the result.
+  A release build (`cargo install`, `cargo build --release`) installs it to
+  `~/.agents/skills/vidcapture/` (Codex, OpenCode) and
+  `~/.claude/skills/vidcapture/` (Claude Code). Set
+  `VIDCAPTURE_SKIP_SKILL_INSTALL=1` to skip that. See `build.rs`.
+
+Working on vidcapture itself? The development skill is
+[`.agents/skills/vidcapture-dev/SKILL.md`](.agents/skills/vidcapture-dev/SKILL.md)
+(also at `.claude/skills/vidcapture-dev/`).
 
 ## Design docs
 

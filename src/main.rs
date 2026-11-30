@@ -7,6 +7,7 @@ mod output;
 mod platform;
 mod terminal;
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use chrono::Local;
@@ -22,23 +23,51 @@ fn main() {
 
     let args = Args::parse();
 
-    let result = match args.command {
-        Command::Start(start_args) => run_capture(start_args),
-        Command::Cut(cut_args) => cut::run(cut_args),
-        Command::Label(label_args) => label::run(label_args),
+    let (name, result) = match args.command {
+        Command::Start(start_args) => ("start", run_capture(start_args)),
+        Command::Cut(cut_args) => ("cut", cut::run(cut_args)),
+        Command::Label(label_args) => ("label", label::run(label_args)),
         Command::Help => {
             terminal::print_help();
-            Ok(())
+            return;
         }
     };
 
-    if let Err(e) = result {
+    if let Err(e) = &result {
         terminal::print_error(&e.to_string());
+    }
+    if args.json {
+        println!("{}", json_result(name, &result, terminal::take_warnings()));
+    }
+    if result.is_err() {
         std::process::exit(1);
     }
 }
 
-fn run_capture(args: StartArgs) -> anyhow::Result<()> {
+/// The `--json` result: what an agent needs to act on without parsing the
+/// human messages on stderr.
+fn json_result(
+    command: &str,
+    result: &anyhow::Result<PathBuf>,
+    warnings: Vec<String>,
+) -> serde_json::Value {
+    match result {
+        Ok(output) => serde_json::json!({
+            "ok": true,
+            "command": command,
+            "output": output.to_string_lossy(),
+            "warnings": warnings,
+        }),
+        Err(e) => serde_json::json!({
+            "ok": false,
+            "command": command,
+            "error": e.to_string(),
+            "warnings": warnings,
+        }),
+    }
+}
+
+fn run_capture(args: StartArgs) -> anyhow::Result<PathBuf> {
     // Resolve output directory (creating it if -o is set), generate the
     // timestamped filename, and pick a non-colliding final path.
     let timestamp = Local::now();
@@ -113,8 +142,9 @@ fn run_capture(args: StartArgs) -> anyhow::Result<()> {
         // user can copy/paste it (e.g. `ls ${Saved to ...}`).
         let display = output::segment_display_pattern(&path);
         terminal::print_saved(&display);
+        Ok(display)
     } else {
         terminal::print_saved(&path);
+        Ok(path)
     }
-    Ok(())
 }
