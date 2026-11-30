@@ -7,7 +7,10 @@
 **Website:** <https://vidcapture.elvisbrevi.cl>
 
 Record your screen and audio from the terminal. Stop it with one key. Cut a
-precise range out of the result, and caption it, without opening an editor.
+precise range out of the result, caption it, and turn it into a launch trailer,
+without opening an editor.
+
+[Watch a trailer rendered by `vidcapture render`](https://vidcapture.elvisbrevi.cl/#render).
 
 ```
 $ vidcapture start
@@ -68,8 +71,8 @@ No GUI, no project files, no export dialog — one binary that shells out to
 
 [ffmpeg](https://ffmpeg.org) is the only requirement. A loopback device for
 system audio is optional; without one, `start` records the screen and
-microphone and warns that system audio is missing. **`cut` and `label` need
-only ffmpeg**: no audio devices, no screen-recording permission.
+microphone and warns that system audio is missing. **`cut`, `label`, `render`, and
+`zoom` need only ffmpeg**: no audio devices, no screen-recording permission.
 
 | | macOS | Linux | Windows |
 | --- | --- | --- | --- |
@@ -230,7 +233,7 @@ are in `vidcapture help`.
 vidcapture is built to be driven by an agent from a user's request ("record
 30 seconds and caption the intro"):
 
-- **`--json`** on `start`, `cut`, and `label` prints one result object on stdout:
+- **`--json`** on every command prints one result object on stdout:
   `{"ok": true, "command": "cut", "output": "talk_cut.mp4", "warnings": []}`,
   or `{"ok": false, ..., "error": "..."}` with exit code 1. Usage errors exit 2.
 - **Stop without a keyboard** — write `s` to `start`'s stdin, or on macOS and
@@ -259,7 +262,7 @@ beside the usage skill.
 - [`PRD.md`](PRD.md) — product spec and implementation decisions
 - [`CONTEXT.md`](CONTEXT.md) — domain vocabulary
 - [`docs/adr/`](docs/adr) — architecture decision records
-- [`landing/`](landing) — source of the website, deployed to Cloudflare Pages
+- [`landing/`](landing) — source of the website, deployed to Cloudflare Workers
 
 ## License
 

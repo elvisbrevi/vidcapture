@@ -839,3 +839,23 @@ tbody th {
 .fine {
   font-size: 12px;
 }
+
+/* ---------- trailer ---------- */
+
+.trailer {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 6px;
+  background: #000;
+}
+
+.player figcaption {
+  margin-top: 8px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.snippet + .snippet {
+  margin-top: 12px;
+}
