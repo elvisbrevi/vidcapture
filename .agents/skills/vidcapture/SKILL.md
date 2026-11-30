@@ -1,6 +1,6 @@
 ---
 name: vidcapture
-description: Use when implementing a vidcapture change or fixing review findings; follow its product contract, module ownership, test seams, and ffmpeg edge cases.
+description: Use when implementing a vidcapture change or fixing review findings, including the trailer/timeline render work (music and sound layers, ducking, animated text, bars, zoom, transitions); follow its product contract, module ownership, test seams, and ffmpeg edge cases.
 ---
 
 # Develop vidcapture
@@ -31,6 +31,8 @@ description: Use when implementing a vidcapture change or fixing review findings
 - For filter escaping changes, follow the rendered-frame procedure below; command-argument assertions alone cannot verify what appears in the video.
 
 ## ffmpeg gotchas
+
+For timeline rendering (trailers: audio layers, ducking, ASS text, bars, zoom keyframes, transitions), read `references/trailer-render.md` first. It records filter behaviour that only shows up in rendered output, such as `crop` evaluating its size once.
 
 ### `drawtext` filter escaping
 
