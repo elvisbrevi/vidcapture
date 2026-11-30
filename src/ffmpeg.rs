@@ -475,7 +475,14 @@ pub fn parse_written_length(stderr: &str) -> Option<Duration> {
 /// frame size as JSON.
 pub fn build_probe_command(path: &Path) -> Command {
     let mut cmd = Command::new("ffprobe");
-    cmd.args(["-v", "error", "-show_entries", "format=duration:stream=codec_type,width,height", "-of", "json"]);
+    cmd.args([
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration:stream=codec_type,width,height:stream_side_data=rotation:stream_tags=rotate",
+        "-of",
+        "json",
+    ]);
     cmd.arg(path);
     cmd
 }
@@ -490,10 +497,17 @@ pub fn parse_probe_output(json: &str) -> Result<MediaInfo, String> {
         .map(|secs| Duration::from_millis((secs * 1000.0).round() as u64));
     let streams = value["streams"].as_array().cloned().unwrap_or_default();
     let has_audio = streams.iter().any(|s| s["codec_type"] == "audio");
-    let size = streams
-        .iter()
-        .find(|s| s["codec_type"] == "video")
-        .and_then(|s| Some((s["width"].as_u64()? as u32, s["height"].as_u64()? as u32)));
+    let size = streams.iter().find(|s| s["codec_type"] == "video").and_then(|s| {
+        let (w, h) = (s["width"].as_u64()? as u32, s["height"].as_u64()? as u32);
+        // A phone's portrait clip is stored landscape with a rotation, and
+        // ffmpeg turns it upright as it decodes.
+        let rotation = s["side_data_list"]
+            .as_array()
+            .and_then(|list| list.iter().find_map(|d| d["rotation"].as_f64()))
+            .or_else(|| s["tags"]["rotate"].as_str()?.parse().ok())
+            .unwrap_or(0.0);
+        Some(if (rotation.abs() as i64) % 180 == 90 { (h, w) } else { (w, h) })
+    });
     Ok(MediaInfo { duration, has_audio, size })
 }
 
@@ -963,6 +977,12 @@ mod tests {
         assert_eq!(info.duration, Some(Duration::from_millis(12345)));
         assert!(info.has_audio);
         assert_eq!(info.size, Some((1280, 720)));
+
+        let portrait = parse_probe_output(
+            r#"{"streams":[{"codec_type":"video","width":1920,"height":1080,"side_data_list":[{"rotation":-90}]}],"format":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(portrait.size, Some((1080, 1920)));
 
         let silent = parse_probe_output(r#"{"streams":[{"codec_type":"video","width":2,"height":2}],"format":{}}"#).unwrap();
         assert!(!silent.has_audio);

@@ -133,6 +133,13 @@ impl ZoomArgs {
     /// The range to analyse, given the source's length when neither end is set.
     pub fn validate_range(&self, source_length: Duration) -> Result<CutRange, String> {
         let to = match (self.to, self.length) {
+            (None, None) if self.from >= source_length => {
+                return Err(format!(
+                    "--from ({}) is past the end of the video ({})",
+                    format_duration(self.from),
+                    format_duration(source_length)
+                ));
+            }
             (None, None) => Some(source_length),
             (to, _) => to,
         };
@@ -1012,6 +1019,15 @@ mod tests {
     }
 
     // ---- label subcommand tests ----
+
+    #[test]
+    fn zoom_range_defaults_to_the_whole_video_and_names_the_flag_given() {
+        let args = |from: u64| ZoomArgs { source: PathBuf::from("v.mp4"), from: Duration::from_secs(from), to: None, length: None, verbose: false };
+        let range = args(2).validate_range(Duration::from_secs(20)).unwrap();
+        assert_eq!((range.start, range.length), (Duration::from_secs(2), Duration::from_secs(18)));
+        let err = args(30).validate_range(Duration::from_secs(20)).unwrap_err();
+        assert_eq!(err, "--from (30s) is past the end of the video (20s)");
+    }
 
     fn label_from(spec: &str) -> Label {
         parse_label_spec(spec)

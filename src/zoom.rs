@@ -12,7 +12,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use crate::ffmpeg::format_seconds;
-use crate::timeline::{Ease, ZoomKey};
+use crate::timeline::{Ease, Fit, ZoomKey};
 
 /// Size of the difference frames analysed: small enough to read fast,
 /// fine enough to place a zoom.
@@ -195,6 +195,27 @@ fn secs(d: Duration) -> f64 {
     d.as_secs_f64()
 }
 
+/// Move keyframe centers from the source's frame to the output frame the
+/// clip is fitted into: letterboxed by `contain`, cropped by `cover`.
+pub fn fit_to_frame(keys: &mut [ZoomKey], source: (u32, u32), frame: (u32, u32), fit: Fit) {
+    let (sw, sh) = (source.0 as f64, source.1 as f64);
+    let (w, h) = (frame.0 as f64, frame.1 as f64);
+    let s = match fit {
+        Fit::Contain => (w / sw).min(h / sh),
+        Fit::Cover => (w / sw).max(h / sh),
+    };
+    let (dw, dh) = (sw * s, sh * s);
+    let round = |v: f64| (v.clamp(0.0, 1.0) * 100.0).round() / 100.0;
+    for k in keys {
+        if let Some((x, y)) = k.center {
+            k.center = Some((
+                round(((w - dw) / 2.0 + x * dw) / w),
+                round(((h - dh) / 2.0 + y * dh) / h),
+            ));
+        }
+    }
+}
+
 /// Keyframes as the timeline writes them, ready to paste into a clip's `zoom`.
 pub fn keys_to_json(keys: &[ZoomKey]) -> serde_json::Value {
     keys.iter()
@@ -262,6 +283,23 @@ mod tests {
             "{:?}",
             keys[0]
         );
+    }
+
+    #[test]
+    fn centers_follow_the_footage_into_a_letterboxed_or_cropped_frame() {
+        let keys = || vec![key(1.0, 2.0, Some((0.25, 0.5)))];
+        // A 16:9 source in a 9:16 frame: contain shrinks it into the middle band,
+        // cover keeps only the middle third of its width.
+        let mut contain = keys();
+        fit_to_frame(&mut contain, (1920, 1080), (1080, 1920), Fit::Contain);
+        assert_eq!(contain[0].center, Some((0.25, 0.5)));
+        let mut cover = keys();
+        fit_to_frame(&mut cover, (1920, 1080), (1080, 1920), Fit::Cover);
+        assert_eq!(cover[0].center, Some((0.0, 0.5)));
+        // Same aspect: unchanged.
+        let mut same = keys();
+        fit_to_frame(&mut same, (1280, 720), (1920, 1080), Fit::Contain);
+        assert_eq!(same[0].center, Some((0.25, 0.5)));
     }
 
     #[test]

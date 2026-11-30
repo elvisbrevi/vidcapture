@@ -103,6 +103,12 @@ pub fn run_zoom(args: ZoomArgs) -> anyhow::Result<()> {
         anyhow::bail!("Source file not found: {}", args.source.display());
     }
     let info = ffmpeg::probe_media(&args.source).map_err(anyhow::Error::msg)?;
+    if info.duration.is_none() && args.to.is_none() && args.length.is_none() {
+        anyhow::bail!(
+            "{} does not report its length; give --to or --length",
+            args.source.display()
+        );
+    }
     let range = args
         .validate_range(info.duration.unwrap_or(Duration::MAX))
         .map_err(anyhow::Error::msg)?;
@@ -145,8 +151,14 @@ fn resolve_auto_zoom(timeline: &mut Timeline, verbose: bool) -> anyhow::Result<(
             continue;
         }
         match &clip.input {
-            ClipInput::Video { path, start, .. } => {
+            ClipInput::Video {
+                path, start, size, ..
+            } => {
                 clip.zoom = follow_activity(path, *start, clip.length, verbose)?;
+                if let Some(size) = size {
+                    let frame = (timeline.width, timeline.height);
+                    zoom::fit_to_frame(&mut clip.zoom, *size, frame, clip.fit);
+                }
                 eprintln!(
                     "clips[{}]: auto-zoom found {} keyframe(s)",
                     i,

@@ -174,6 +174,8 @@ pub enum ClipInput {
         path: PathBuf,
         start: Duration,
         has_audio: bool,
+        /// Frame size of the source, as it is displayed.
+        size: Option<(u32, u32)>,
     },
     Image {
         path: PathBuf,
@@ -450,6 +452,9 @@ const DEFAULT_FONT: &str = "Arial";
 const DEFAULT_ZOOM_OVER: Duration = Duration::from_millis(500);
 const DEFAULT_TRANSITION: Duration = Duration::from_millis(500);
 const MAX_ZOOM: f64 = 6.0;
+const MAX_TIME: Duration = Duration::from_secs(24 * 3600);
+/// ffmpeg's `xfade` refuses longer transitions.
+const MAX_TRANSITION: Duration = Duration::from_secs(60);
 
 // ---------------------------------------------------------------------------
 // Validation
@@ -578,6 +583,46 @@ pub fn resolve(
         .map(|c| color(&c, "background", &mut issues))
         .unwrap_or_else(|| "black".to_string());
 
+    // A transition overlaps two clips, so it must fit inside both: inside the
+    // previous clip after that clip's own incoming transition.
+    if issues.is_empty() {
+        let (mut prev_len, mut prev_in) = (Duration::ZERO, Duration::ZERO);
+        for (i, clip) in clips.iter().enumerate() {
+            let incoming = clip.transition.map_or(Duration::ZERO, |t| t.length);
+            if clip.transition.is_some()
+                && (incoming.is_zero()
+                    || incoming > MAX_TRANSITION
+                    || incoming >= clip.length
+                    || incoming + prev_in >= prev_len)
+            {
+                issues.push(Issue::new(
+                    "invalid_transition_length",
+                    format!("clips[{}].transition.length", i),
+                    format!(
+                        "A {}ms transition does not fit between a {}ms clip and a {}ms clip.",
+                        incoming.as_millis(),
+                        prev_len.as_millis(),
+                        clip.length.as_millis()
+                    ),
+                    "Make it shorter than both clips (and their other transitions), and at most 60s.",
+                ));
+            }
+            (prev_len, prev_in) = (clip.length, incoming);
+        }
+    }
+
+    let font = spec.font;
+    if let Some(f) = &font
+        && (f.trim().is_empty() || f.contains(','))
+    {
+        issues.push(Issue::new(
+            "invalid_font",
+            "font",
+            format!("Invalid font '{}'.", f),
+            "One installed font family name, without commas, e.g. \"Inter\".",
+        ));
+    }
+
     // With a broken clip the length is unknown: skip the end-of-video checks
     // rather than report every window as past it.
     let clips_ok = !clips.is_empty() && issues.is_empty();
@@ -698,7 +743,7 @@ pub fn resolve(
         height,
         fps,
         background,
-        font: spec.font.unwrap_or_else(|| DEFAULT_FONT.to_string()),
+        font: font.unwrap_or_else(|| DEFAULT_FONT.to_string()),
         clips,
         texts,
         bars,
@@ -792,13 +837,33 @@ fn resolve_clip(
                         return None;
                     }
                 };
+                if info.size.is_none() {
+                    issues.push(Issue::new(
+                        "no_video_stream",
+                        format!("{}.source", path),
+                        format!("{} has no video.", file.display()),
+                        "Use it as an audio layer instead, or pick a video or image file.",
+                    ));
+                    return None;
+                }
                 if index == 0 || first_video_size.is_none() {
                     *first_video_size = first_video_size.or(info.size);
                 }
+                // Containers such as a MediaRecorder .webm report no length:
+                // then the clip must give one, and the end is not checked.
                 let source_length = info.duration.unwrap_or(Duration::MAX);
                 let end = match (to, length) {
                     (Some(to), _) => to,
-                    (None, Some(len)) => from + len,
+                    (None, Some(len)) => from.saturating_add(len),
+                    (None, None) if info.duration.is_none() => {
+                        issues.push(Issue::new(
+                            "unknown_length",
+                            format!("{}.to", path),
+                            format!("{} does not report its length.", file.display()),
+                            "Give the clip a `to` or `length`.",
+                        ));
+                        return None;
+                    }
                     (None, None) => source_length,
                 };
                 if from >= source_length {
@@ -810,7 +875,7 @@ fn resolve_clip(
                     ));
                     return None;
                 }
-                if end > source_length + Duration::from_millis(50) {
+                if end > source_length.saturating_add(Duration::from_millis(50)) {
                     issues.push(Issue::new(
                         "range_outside_source",
                         format!("{}.to", path),
@@ -828,6 +893,7 @@ fn resolve_clip(
                         path: file,
                         start: from,
                         has_audio: info.has_audio,
+                        size: info.size,
                     },
                     end.saturating_sub(from),
                 )
@@ -1151,7 +1217,8 @@ fn resolve_audio(
                 "sound effect",
                 issues,
             )?;
-            (AudioInput::Sfx(sfx), Some(sfx.natural_length()))
+            let natural = (to.is_none() && length.is_none()).then(|| sfx.natural_length());
+            (AudioInput::Sfx(sfx), natural)
         }
         (Some(source), None) => {
             let file = base_dir.join(source);
@@ -1164,21 +1231,31 @@ fn resolve_audio(
                 ));
                 return None;
             }
+            let info = match probe(&file) {
+                Ok(info) => info,
+                Err(e) => {
+                    issues.push(Issue::new(
+                        "unreadable_source",
+                        format!("{}.source", path),
+                        e,
+                        "Check that the file is audio ffmpeg can open.",
+                    ));
+                    return None;
+                }
+            };
+            if !info.has_audio {
+                issues.push(Issue::new(
+                    "no_audio_stream",
+                    format!("{}.source", path),
+                    format!("{} has no audio.", file.display()),
+                    "Pick a file with sound.",
+                ));
+                return None;
+            }
             let natural = if a.looped {
                 None
             } else {
-                match probe(&file) {
-                    Ok(info) => info.duration.map(|d| d.saturating_sub(from)),
-                    Err(e) => {
-                        issues.push(Issue::new(
-                            "unreadable_source",
-                            format!("{}.source", path),
-                            e,
-                            "Check that the file is audio ffmpeg can open.",
-                        ));
-                        return None;
-                    }
-                }
+                info.duration.map(|d| d.saturating_sub(from))
             };
             (
                 AudioInput::File {
@@ -1291,7 +1368,15 @@ fn time(value: Option<&TimeSpec>, path: &str, issues: &mut Vec<Issue>) -> Option
         }
         TimeSpec::Seconds(s) => Err(format!("Negative time: {}", s)),
         TimeSpec::Text(t) => parse_timespec(t.trim()),
-    };
+    }
+    .and_then(|d| {
+        // Bounded so sums of times can never overflow.
+        if d > MAX_TIME {
+            Err(format!("Time {}ms is longer than a day.", d.as_millis()))
+        } else {
+            Ok(d)
+        }
+    });
     parsed
         .map_err(|e| {
             issues.push(Issue::new(
@@ -1362,7 +1447,7 @@ pub fn parse_ass_color(value: &str) -> Option<AssColor> {
         "black" => "000000".to_string(),
         other => other.strip_prefix('#')?.to_string(),
     };
-    if hex.len() != 6 {
+    if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
     let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
@@ -1503,6 +1588,94 @@ mod tests {
         assert_eq!(
             codes(r##"{"clips":[{"source":"nope.mp4"}]}"##),
             vec!["source_not_found"]
+        );
+    }
+
+    #[test]
+    fn transitions_must_fit_inside_both_clips() {
+        assert_eq!(
+            codes(
+                r##"{"clips":[{"color":"#000000","length":1},{"color":"#000000","length":1,"transition":{"type":"fade","length":3}}]}"##
+            ),
+            vec!["invalid_transition_length"]
+        );
+        // Two transitions sharing one short middle clip.
+        assert_eq!(
+            codes(
+                r##"{"clips":[{"color":"#000000","length":3},
+                     {"color":"#000000","length":1,"transition":{"type":"fade","length":0.6}},
+                     {"color":"#000000","length":3,"transition":{"type":"fade","length":0.6}}]}"##
+            ),
+            vec!["invalid_transition_length"]
+        );
+    }
+
+    #[test]
+    fn a_sound_effect_plays_for_the_length_asked() {
+        let t = resolve_str(r##"{"clips":[{"color":"#000000","length":6}],"audio":[{"sfx":"riser","length":4},{"sfx":"boom"}]}"##).unwrap();
+        assert_eq!(t.audio[0].length, Duration::from_secs(4));
+        assert_eq!(t.audio[1].length, Sfx::Boom.natural_length());
+    }
+
+    #[test]
+    fn sources_must_have_the_stream_they_are_used_for_and_a_length() {
+        let dir = std::env::temp_dir().join("vidcapture_timeline_streams");
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["silent.mp4", "music.mp3", "stream.webm"] {
+            std::fs::write(dir.join(f), b"").unwrap();
+        }
+        let probe = |p: &Path| -> Result<MediaInfo, String> {
+            let name = p.file_name().unwrap().to_string_lossy().to_string();
+            Ok(match name.as_str() {
+                "silent.mp4" => MediaInfo {
+                    duration: Some(Duration::from_secs(5)),
+                    has_audio: false,
+                    size: Some((640, 360)),
+                },
+                "music.mp3" => MediaInfo {
+                    duration: Some(Duration::from_secs(5)),
+                    has_audio: true,
+                    size: None,
+                },
+                _ => MediaInfo {
+                    duration: None,
+                    has_audio: true,
+                    size: Some((640, 360)),
+                },
+            })
+        };
+        let json = r##"{"clips":[{"source":"music.mp3"},{"source":"stream.webm"},{"source":"stream.webm","length":2}],
+                        "audio":[{"source":"silent.mp4","loop":true}]}"##;
+        let issues = resolve(parse(json).unwrap(), &dir, &probe).unwrap_err();
+        let codes: Vec<_> = issues.iter().map(|i| (i.code, i.path.as_str())).collect();
+        assert_eq!(
+            codes,
+            vec![
+                ("no_video_stream", "clips[0].source"),
+                ("unknown_length", "clips[1].to"),
+                ("no_audio_stream", "audio[0].source")
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hostile_values_are_issues_not_panics() {
+        assert_eq!(
+            codes(
+                r##"{"clips":[{"color":"#000000","length":2}],"text":[{"text":"x","color":"#aébcd"}]}"##
+            ),
+            vec!["invalid_color"]
+        );
+        assert_eq!(
+            codes(
+                r##"{"clips":[{"color":"#000000","length":2,"zoom":[{"at":0,"scale":2,"over":1e17},{"at":1,"scale":1}]}]}"##
+            ),
+            vec!["invalid_time"]
+        );
+        assert_eq!(
+            codes(r##"{"font":"Inter, sans-serif","clips":[{"color":"#000000","length":2}]}"##),
+            vec!["invalid_font"]
         );
     }
 
