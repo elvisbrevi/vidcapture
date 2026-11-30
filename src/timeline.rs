@@ -1,0 +1,1546 @@
+//! Timeline: the JSON document `vidcapture render` reads, and its validation.
+//!
+//! A timeline is written by a person or an agent, so every problem is reported
+//! as an [`Issue`] with a code, the JSON path of the field, and a hint, and all
+//! issues are collected in one pass rather than stopping at the first.
+//!
+//! Times on the timeline (`text`, `bars`, `effects`, and `audio.at`) are
+//! measured from the start of the rendered video. A clip's `from`/`to` and an
+//! audio file's `from`/`to` pick the part of their *source* that is used.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Deserialize;
+
+use crate::cli::{parse_ffmpeg_color, parse_timespec};
+
+// ---------------------------------------------------------------------------
+// The document as written
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimelineSpec {
+    pub size: Option<String>,
+    pub fps: Option<u32>,
+    pub background: Option<String>,
+    pub font: Option<String>,
+    pub clips: Vec<ClipSpec>,
+    #[serde(default)]
+    pub text: Vec<TextSpec>,
+    #[serde(default)]
+    pub bars: Vec<BarSpec>,
+    #[serde(default)]
+    pub audio: Vec<AudioSpec>,
+    #[serde(default)]
+    pub effects: Vec<EffectSpec>,
+}
+
+/// A time value: a timespec string (`"1.5s"`, `"00:01:02"`) or a number of
+/// seconds.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum TimeSpec {
+    Seconds(f64),
+    Text(String),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClipSpec {
+    pub source: Option<PathBuf>,
+    pub color: Option<String>,
+    pub from: Option<TimeSpec>,
+    pub to: Option<TimeSpec>,
+    pub length: Option<TimeSpec>,
+    pub fit: Option<String>,
+    pub zoom: Option<ZoomSpec>,
+    pub transition: Option<TransitionSpec>,
+    pub volume: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum ZoomSpec {
+    Auto(String),
+    Keys(Vec<ZoomKeySpec>),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ZoomKeySpec {
+    pub at: TimeSpec,
+    pub scale: Option<f64>,
+    pub center: Option<[f64; 2]>,
+    pub over: Option<TimeSpec>,
+    pub ease: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransitionSpec {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub length: Option<TimeSpec>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextSpec {
+    pub text: String,
+    pub from: Option<TimeSpec>,
+    pub to: Option<TimeSpec>,
+    pub length: Option<TimeSpec>,
+    pub preset: Option<String>,
+    pub animate: Option<String>,
+    pub position: Option<String>,
+    pub color: Option<String>,
+    pub accent: Option<String>,
+    pub size: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BarSpec {
+    pub from: Option<TimeSpec>,
+    pub to: Option<TimeSpec>,
+    pub length: Option<TimeSpec>,
+    pub color: Option<String>,
+    pub position: Option<String>,
+    pub height: Option<u32>,
+    pub animate: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioSpec {
+    pub source: Option<PathBuf>,
+    pub sfx: Option<String>,
+    pub at: Option<TimeSpec>,
+    pub from: Option<TimeSpec>,
+    pub to: Option<TimeSpec>,
+    pub length: Option<TimeSpec>,
+    pub volume: Option<f64>,
+    pub fade_in: Option<TimeSpec>,
+    pub fade_out: Option<TimeSpec>,
+    #[serde(rename = "loop", default)]
+    pub looped: bool,
+    #[serde(default)]
+    pub duck: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EffectSpec {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub from: Option<TimeSpec>,
+    pub to: Option<TimeSpec>,
+    pub length: Option<TimeSpec>,
+}
+
+// ---------------------------------------------------------------------------
+// The validated timeline
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct Timeline {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub background: String,
+    pub font: String,
+    pub clips: Vec<Clip>,
+    pub texts: Vec<Text>,
+    pub bars: Vec<Bar>,
+    pub audio: Vec<AudioLayer>,
+    pub effects: Vec<Effect>,
+}
+
+impl Timeline {
+    /// Length of the rendered video: every clip, less the overlap of each
+    /// transition.
+    pub fn duration(&self) -> Duration {
+        self.clips.iter().fold(Duration::ZERO, |total, clip| {
+            total + clip.length - clip.transition.map_or(Duration::ZERO, |t| t.length)
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClipInput {
+    Video {
+        path: PathBuf,
+        start: Duration,
+        has_audio: bool,
+    },
+    Image {
+        path: PathBuf,
+    },
+    Color {
+        color: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fit {
+    Contain,
+    Cover,
+}
+
+#[derive(Debug, Clone)]
+pub struct Clip {
+    pub input: ClipInput,
+    pub length: Duration,
+    pub fit: Fit,
+    /// `"zoom": "auto"`: keyframes still to be worked out from the footage.
+    pub auto_zoom: bool,
+    pub zoom: Vec<ZoomKey>,
+    /// How this clip joins the one before it. Never set on the first clip.
+    pub transition: Option<Transition>,
+    pub volume: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ZoomKey {
+    /// When the move starts, measured from the start of the clip.
+    pub at: Duration,
+    /// How long the move takes to reach `scale` and `center`.
+    pub over: Duration,
+    pub scale: f64,
+    /// Point of the frame kept in view, as fractions of width and height.
+    /// `None` keeps the previous center.
+    pub center: Option<(f64, f64)>,
+    pub ease: Ease,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ease {
+    Linear,
+    Smooth,
+    Snap,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Transition {
+    pub kind: &'static str,
+    pub length: Duration,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Text {
+    pub text: String,
+    pub start: Duration,
+    pub length: Duration,
+    pub preset: Preset,
+    pub animate: Animate,
+    /// ASS alignment (numpad layout) overriding the preset's.
+    pub align: Option<u8>,
+    /// `&HBBGGRR&`-ready colors, already converted from `#RRGGBB`.
+    pub color: Option<AssColor>,
+    pub accent: Option<AssColor>,
+    pub size: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Preset {
+    Hero,
+    Title,
+    Subtitle,
+    LowerThird,
+    Caption,
+    Kicker,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Animate {
+    None,
+    Fade,
+    Pop,
+    SlideUp,
+    SlideLeft,
+    Typewriter,
+    Glitch,
+    Focus,
+    ZoomOut,
+}
+
+/// A color in ASS's byte order: blue, green, red, plus alpha where 0 is
+/// opaque.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AssColor {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub alpha: u8,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bar {
+    pub start: Duration,
+    pub length: Duration,
+    pub color: String,
+    pub position: BarPosition,
+    pub height: u32,
+    pub slide: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarPosition {
+    Top,
+    Center,
+    Bottom,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioLayer {
+    pub input: AudioInput,
+    /// Where the layer starts on the timeline.
+    pub at: Duration,
+    /// How long the layer plays, already cut to the end of the timeline.
+    pub length: Duration,
+    pub volume: f64,
+    pub fade_in: Duration,
+    pub fade_out: Duration,
+    /// Lower this layer whenever any non-ducked sound plays.
+    pub duck: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AudioInput {
+    File {
+        path: PathBuf,
+        start: Duration,
+        looped: bool,
+    },
+    Sfx(Sfx),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sfx {
+    Whoosh,
+    Hit,
+    Boom,
+    Riser,
+    Click,
+}
+
+impl Sfx {
+    /// The length a sound effect plays for when the timeline gives none.
+    pub fn natural_length(self) -> Duration {
+        Duration::from_millis(match self {
+            Sfx::Whoosh => 700,
+            Sfx::Hit => 800,
+            Sfx::Boom => 1800,
+            Sfx::Riser => 2000,
+            Sfx::Click => 80,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Effect {
+    pub kind: EffectKind,
+    pub start: Duration,
+    pub length: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectKind {
+    Glitch,
+    Shake,
+    Flash,
+    Vignette,
+    Grain,
+    Blur,
+    Mono,
+}
+
+// ---------------------------------------------------------------------------
+// Names accepted in the document
+// ---------------------------------------------------------------------------
+
+pub const PRESETS: &[(&str, Preset)] = &[
+    ("hero", Preset::Hero),
+    ("title", Preset::Title),
+    ("subtitle", Preset::Subtitle),
+    ("lower-third", Preset::LowerThird),
+    ("caption", Preset::Caption),
+    ("kicker", Preset::Kicker),
+];
+
+pub const ANIMATIONS: &[(&str, Animate)] = &[
+    ("none", Animate::None),
+    ("fade", Animate::Fade),
+    ("pop", Animate::Pop),
+    ("slide-up", Animate::SlideUp),
+    ("slide-left", Animate::SlideLeft),
+    ("typewriter", Animate::Typewriter),
+    ("glitch", Animate::Glitch),
+    ("focus", Animate::Focus),
+    ("zoom-out", Animate::ZoomOut),
+];
+
+pub const POSITIONS: &[(&str, u8)] = &[
+    ("bottom-left", 1),
+    ("bottom", 2),
+    ("bottom-right", 3),
+    ("left", 4),
+    ("center", 5),
+    ("right", 6),
+    ("top-left", 7),
+    ("top", 8),
+    ("top-right", 9),
+];
+
+pub const SFX: &[(&str, Sfx)] = &[
+    ("whoosh", Sfx::Whoosh),
+    ("hit", Sfx::Hit),
+    ("boom", Sfx::Boom),
+    ("riser", Sfx::Riser),
+    ("click", Sfx::Click),
+];
+
+pub const EFFECTS: &[(&str, EffectKind)] = &[
+    ("glitch", EffectKind::Glitch),
+    ("shake", EffectKind::Shake),
+    ("flash", EffectKind::Flash),
+    ("vignette", EffectKind::Vignette),
+    ("grain", EffectKind::Grain),
+    ("blur", EffectKind::Blur),
+    ("mono", EffectKind::Mono),
+];
+
+/// `xfade` transitions offered by name. A subset of ffmpeg's list, picked to
+/// read well in a trailer.
+pub const TRANSITIONS: &[&str] = &[
+    "fade",
+    "fadeblack",
+    "fadewhite",
+    "dissolve",
+    "wipeleft",
+    "wiperight",
+    "wipeup",
+    "wipedown",
+    "slideleft",
+    "slideright",
+    "slideup",
+    "slidedown",
+    "circleopen",
+    "circleclose",
+    "radial",
+    "pixelize",
+    "zoomin",
+    "smoothleft",
+    "smoothright",
+];
+
+const EASES: &[(&str, Ease)] = &[
+    ("smooth", Ease::Smooth),
+    ("linear", Ease::Linear),
+    ("snap", Ease::Snap),
+];
+
+const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp"];
+
+const DEFAULT_SIZE: (u32, u32) = (1920, 1080);
+const DEFAULT_FPS: u32 = 30;
+const DEFAULT_FONT: &str = "Arial";
+const DEFAULT_ZOOM_OVER: Duration = Duration::from_millis(500);
+const DEFAULT_TRANSITION: Duration = Duration::from_millis(500);
+const MAX_ZOOM: f64 = 6.0;
+
+// ---------------------------------------------------------------------------
+// Validation
+// ---------------------------------------------------------------------------
+
+/// One problem with a timeline, in a shape an agent can act on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Issue {
+    pub code: &'static str,
+    /// JSON path of the field, e.g. `clips[2].zoom[0].at`.
+    pub path: String,
+    pub message: String,
+    pub hint: String,
+}
+
+impl Issue {
+    fn new(
+        code: &'static str,
+        path: impl Into<String>,
+        message: impl Into<String>,
+        hint: impl Into<String>,
+    ) -> Self {
+        Self {
+            code,
+            path: path.into(),
+            message: message.into(),
+            hint: hint.into(),
+        }
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "code": self.code,
+            "path": self.path,
+            "message": self.message,
+            "hint": self.hint,
+        })
+    }
+}
+
+/// What the timeline needs to know about a media file.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MediaInfo {
+    pub duration: Option<Duration>,
+    pub has_audio: bool,
+    pub size: Option<(u32, u32)>,
+}
+
+/// Parse a timeline document. A JSON syntax error or a field of the wrong
+/// type becomes a single `invalid_json` issue.
+pub fn parse(json: &str) -> Result<TimelineSpec, Issue> {
+    serde_json::from_str(json).map_err(|e| {
+        Issue::new(
+            "invalid_json",
+            format!("line {}, column {}", e.line(), e.column()),
+            e.to_string(),
+            "Fix the JSON. `vidcapture render --schema` prints every field the timeline accepts.",
+        )
+    })
+}
+
+/// Validate a parsed timeline into one the renderer can use.
+///
+/// Relative paths resolve against `base_dir`, the directory of the timeline
+/// file. `probe` reports a media file's duration, audio, and frame size.
+pub fn resolve(
+    spec: TimelineSpec,
+    base_dir: &Path,
+    probe: &dyn Fn(&Path) -> Result<MediaInfo, String>,
+) -> Result<Timeline, Vec<Issue>> {
+    let mut issues = Vec::new();
+
+    if spec.clips.is_empty() {
+        issues.push(Issue::new(
+            "no_clips",
+            "clips",
+            "The timeline has no clips.",
+            "Add at least one clip: {\"source\": \"demo.mp4\"} or {\"color\": \"#000000\", \"length\": \"2s\"}.",
+        ));
+    }
+
+    let mut first_video_size = None;
+    let mut clips = Vec::new();
+    for (i, clip) in spec.clips.into_iter().enumerate() {
+        let path = format!("clips[{}]", i);
+        if let Some(c) = resolve_clip(
+            clip,
+            i,
+            &path,
+            base_dir,
+            probe,
+            &mut issues,
+            &mut first_video_size,
+        ) {
+            clips.push(c);
+        }
+    }
+
+    let (width, height) = match &spec.size {
+        Some(size) => parse_size(size).unwrap_or_else(|| {
+            issues.push(Issue::new(
+                "invalid_size",
+                "size",
+                format!("Invalid size: '{}'.", size),
+                "Use WIDTHxHEIGHT with even numbers, e.g. \"1920x1080\" or \"1080x1920\" for vertical.",
+            ));
+            DEFAULT_SIZE
+        }),
+        None => first_video_size.map(|(w, h): (u32, u32)| (w & !1, h & !1)).unwrap_or(DEFAULT_SIZE),
+    };
+    let fps = match spec.fps {
+        Some(f) if (1..=120).contains(&f) => f,
+        Some(f) => {
+            issues.push(Issue::new(
+                "invalid_fps",
+                "fps",
+                format!("Invalid fps: {}.", f),
+                "Use a frame rate from 1 to 120, e.g. 30.",
+            ));
+            DEFAULT_FPS
+        }
+        None => DEFAULT_FPS,
+    };
+    let background = spec
+        .background
+        .map(|c| color(&c, "background", &mut issues))
+        .unwrap_or_else(|| "black".to_string());
+
+    // With a broken clip the length is unknown: skip the end-of-video checks
+    // rather than report every window as past it.
+    let clips_ok = !clips.is_empty() && issues.is_empty();
+    let duration = if clips_ok {
+        Timeline {
+            width,
+            height,
+            fps,
+            background: String::new(),
+            font: String::new(),
+            clips: clips.clone(),
+            texts: vec![],
+            bars: vec![],
+            audio: vec![],
+            effects: vec![],
+        }
+        .duration()
+    } else {
+        Duration::MAX
+    };
+
+    let mut texts = Vec::new();
+    for (i, t) in spec.text.into_iter().enumerate() {
+        if let Some(t) = resolve_text(t, &format!("text[{}]", i), duration, &mut issues) {
+            texts.push(t);
+        }
+    }
+
+    let mut bars = Vec::new();
+    for (i, b) in spec.bars.into_iter().enumerate() {
+        let path = format!("bars[{}]", i);
+        let Some((start, length)) = window(&path, b.from, b.to, b.length, duration, &mut issues)
+        else {
+            continue;
+        };
+        let position = match b.position.as_deref().unwrap_or("bottom") {
+            "top" => BarPosition::Top,
+            "center" => BarPosition::Center,
+            "bottom" => BarPosition::Bottom,
+            other => {
+                issues.push(Issue::new(
+                    "invalid_position",
+                    format!("{}.position", path),
+                    format!("Unknown bar position '{}'.", other),
+                    "Use top, center, or bottom.",
+                ));
+                continue;
+            }
+        };
+        let slide = match b.animate.as_deref().unwrap_or("none") {
+            "none" => false,
+            "slide" => true,
+            other => {
+                issues.push(Issue::new(
+                    "invalid_animate",
+                    format!("{}.animate", path),
+                    format!("Unknown bar animation '{}'.", other),
+                    "Use none or slide.",
+                ));
+                continue;
+            }
+        };
+        let height_px = b.height.unwrap_or(height / 10).clamp(1, height);
+        bars.push(Bar {
+            start,
+            length,
+            color: color(
+                b.color.as_deref().unwrap_or("black@0.6"),
+                &format!("{}.color", path),
+                &mut issues,
+            ),
+            position,
+            height: height_px,
+            slide,
+        });
+    }
+
+    let mut audio = Vec::new();
+    for (i, a) in spec.audio.into_iter().enumerate() {
+        if let Some(layer) = resolve_audio(
+            a,
+            &format!("audio[{}]", i),
+            base_dir,
+            probe,
+            duration,
+            &mut issues,
+        ) {
+            audio.push(layer);
+        }
+    }
+
+    let mut effects = Vec::new();
+    for (i, e) in spec.effects.into_iter().enumerate() {
+        let path = format!("effects[{}]", i);
+        let kind = lookup(
+            EFFECTS,
+            &e.kind,
+            &format!("{}.type", path),
+            "invalid_effect",
+            "effect",
+            &mut issues,
+        );
+        let w = window(&path, e.from, e.to, e.length, duration, &mut issues);
+        if let (Some(kind), Some((start, length))) = (kind, w) {
+            effects.push(Effect {
+                kind,
+                start,
+                length,
+            });
+        }
+    }
+
+    if !issues.is_empty() {
+        return Err(issues);
+    }
+    Ok(Timeline {
+        width,
+        height,
+        fps,
+        background,
+        font: spec.font.unwrap_or_else(|| DEFAULT_FONT.to_string()),
+        clips,
+        texts,
+        bars,
+        audio,
+        effects,
+    })
+}
+
+fn resolve_clip(
+    clip: ClipSpec,
+    index: usize,
+    path: &str,
+    base_dir: &Path,
+    probe: &dyn Fn(&Path) -> Result<MediaInfo, String>,
+    issues: &mut Vec<Issue>,
+    first_video_size: &mut Option<(u32, u32)>,
+) -> Option<Clip> {
+    let before = issues.len();
+    let from =
+        time(clip.from.as_ref(), &format!("{}.from", path), issues).unwrap_or(Duration::ZERO);
+    let to = time(clip.to.as_ref(), &format!("{}.to", path), issues);
+    let length = time(clip.length.as_ref(), &format!("{}.length", path), issues);
+    if to.is_some() && length.is_some() {
+        issues.push(Issue::new(
+            "conflicting_range",
+            path,
+            "A clip takes `to` or `length`, not both.",
+            "Remove one of them.",
+        ));
+    }
+
+    let (input, length) = match (&clip.source, &clip.color) {
+        (Some(_), Some(_)) | (None, None) => {
+            issues.push(Issue::new(
+                "clip_kind",
+                path,
+                "A clip needs exactly one of `source` (a video or image file) or `color`.",
+                "E.g. {\"source\": \"demo.mp4\", \"from\": \"5s\", \"to\": \"12s\"} or {\"color\": \"#0b0b0f\", \"length\": \"2s\"}.",
+            ));
+            return None;
+        }
+        (None, Some(c)) => {
+            let color = color(c, &format!("{}.color", path), issues);
+            let Some(length) = length.or(to.map(|t| t.saturating_sub(from))) else {
+                issues.push(Issue::new(
+                    "missing_length",
+                    format!("{}.length", path),
+                    "A color clip needs a `length`.",
+                    "E.g. \"length\": \"2s\".",
+                ));
+                return None;
+            };
+            (ClipInput::Color { color }, length)
+        }
+        (Some(source), None) => {
+            let file = base_dir.join(source);
+            let is_image = file
+                .extension()
+                .map(|e| IMAGE_EXTENSIONS.contains(&e.to_string_lossy().to_lowercase().as_str()))
+                .unwrap_or(false);
+            if !file.is_file() {
+                issues.push(Issue::new(
+                    "source_not_found",
+                    format!("{}.source", path),
+                    format!("File not found: {}", file.display()),
+                    "Paths are relative to the timeline file's folder.",
+                ));
+                return None;
+            }
+            if is_image {
+                let Some(length) = length.or(to.map(|t| t.saturating_sub(from))) else {
+                    issues.push(Issue::new(
+                        "missing_length",
+                        format!("{}.length", path),
+                        "An image clip needs a `length`.",
+                        "E.g. \"length\": \"3s\".",
+                    ));
+                    return None;
+                };
+                (ClipInput::Image { path: file }, length)
+            } else {
+                let info = match probe(&file) {
+                    Ok(info) => info,
+                    Err(e) => {
+                        issues.push(Issue::new(
+                            "unreadable_source",
+                            format!("{}.source", path),
+                            e,
+                            "Check that the file is a video ffmpeg can open.",
+                        ));
+                        return None;
+                    }
+                };
+                if index == 0 || first_video_size.is_none() {
+                    *first_video_size = first_video_size.or(info.size);
+                }
+                let source_length = info.duration.unwrap_or(Duration::MAX);
+                let end = match (to, length) {
+                    (Some(to), _) => to,
+                    (None, Some(len)) => from + len,
+                    (None, None) => source_length,
+                };
+                if from >= source_length {
+                    issues.push(Issue::new(
+                        "range_outside_source",
+                        format!("{}.from", path),
+                        format!("`from` ({}ms) is past the end of the source ({}ms).", from.as_millis(), source_length.as_millis()),
+                        "Pick a start inside the video. `vidcapture render --check` reports each source's length.",
+                    ));
+                    return None;
+                }
+                if end > source_length + Duration::from_millis(50) {
+                    issues.push(Issue::new(
+                        "range_outside_source",
+                        format!("{}.to", path),
+                        format!(
+                            "The clip ends at {}ms, past the end of the source ({}ms).",
+                            end.as_millis(),
+                            source_length.as_millis()
+                        ),
+                        "Shorten the clip or move it earlier.",
+                    ));
+                    return None;
+                }
+                (
+                    ClipInput::Video {
+                        path: file,
+                        start: from,
+                        has_audio: info.has_audio,
+                    },
+                    end.saturating_sub(from),
+                )
+            }
+        }
+    };
+    if length.is_zero() {
+        issues.push(Issue::new(
+            "empty_range",
+            path,
+            "The clip has zero length.",
+            "`to` must be after `from`, or `length` positive.",
+        ));
+        return None;
+    }
+
+    let fit = match clip.fit.as_deref().unwrap_or("contain") {
+        "contain" => Fit::Contain,
+        "cover" => Fit::Cover,
+        other => {
+            issues.push(Issue::new(
+                "invalid_fit",
+                format!("{}.fit", path),
+                format!("Unknown fit '{}'.", other),
+                "Use contain (letterbox) or cover (fill and crop).",
+            ));
+            Fit::Contain
+        }
+    };
+
+    let (auto_zoom, zoom) = match clip.zoom {
+        None => (false, Vec::new()),
+        Some(ZoomSpec::Auto(word)) if word == "auto" => (true, Vec::new()),
+        Some(ZoomSpec::Auto(word)) => {
+            issues.push(Issue::new(
+                "invalid_zoom",
+                format!("{}.zoom", path),
+                format!("Unknown zoom '{}'.", word),
+                "Use \"auto\" or a list of keyframes.",
+            ));
+            (false, Vec::new())
+        }
+        Some(ZoomSpec::Keys(keys)) => (
+            false,
+            resolve_zoom(keys, &format!("{}.zoom", path), length, issues),
+        ),
+    };
+
+    let transition = clip.transition.and_then(|t| {
+        let tpath = format!("{}.transition", path);
+        if index == 0 {
+            issues.push(Issue::new(
+                "transition_on_first_clip",
+                &tpath,
+                "The first clip has nothing to transition from.",
+                "Move the transition to the second clip.",
+            ));
+            return None;
+        }
+        let kind = TRANSITIONS.iter().copied().find(|k| *k == t.kind);
+        if kind.is_none() {
+            issues.push(Issue::new(
+                "invalid_transition",
+                format!("{}.type", tpath),
+                format!("Unknown transition '{}'.", t.kind),
+                format!("Use one of: {}.", TRANSITIONS.join(", ")),
+            ));
+        }
+        let len = time(t.length.as_ref(), &format!("{}.length", tpath), issues)
+            .unwrap_or(DEFAULT_TRANSITION);
+        Some(Transition {
+            kind: kind?,
+            length: len,
+        })
+    });
+
+    let volume = clip.volume.unwrap_or(1.0);
+    if !(0.0..=4.0).contains(&volume) {
+        issues.push(Issue::new(
+            "invalid_volume",
+            format!("{}.volume", path),
+            format!("Volume {} is out of range.", volume),
+            "Use 0 (silent) to 4; 1 is unchanged.",
+        ));
+    }
+
+    if issues.len() > before {
+        return None;
+    }
+    Some(Clip {
+        input,
+        length,
+        fit,
+        auto_zoom,
+        zoom,
+        transition,
+        volume,
+    })
+}
+
+fn resolve_zoom(
+    keys: Vec<ZoomKeySpec>,
+    path: &str,
+    clip_length: Duration,
+    issues: &mut Vec<Issue>,
+) -> Vec<ZoomKey> {
+    let mut out: Vec<ZoomKey> = Vec::new();
+    for (i, k) in keys.into_iter().enumerate() {
+        let kpath = format!("{}[{}]", path, i);
+        let Some(at) = time(Some(&k.at), &format!("{}.at", kpath), issues) else {
+            continue;
+        };
+        let over =
+            time(k.over.as_ref(), &format!("{}.over", kpath), issues).unwrap_or(DEFAULT_ZOOM_OVER);
+        let scale = k
+            .scale
+            .unwrap_or_else(|| out.last().map_or(1.0, |p| p.scale));
+        if !(1.0..=MAX_ZOOM).contains(&scale) {
+            issues.push(Issue::new(
+                "invalid_scale",
+                format!("{}.scale", kpath),
+                format!("Zoom scale {} is out of range.", scale),
+                format!("Use 1 (no zoom) to {}; 2 shows half the frame.", MAX_ZOOM),
+            ));
+            continue;
+        }
+        if let Some([x, y]) = k.center
+            && !((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y))
+        {
+            issues.push(Issue::new(
+                "invalid_center",
+                format!("{}.center", kpath),
+                "center must be [x, y] fractions of the frame.",
+                "E.g. [0.5, 0.5] is the middle, [0.8, 0.2] the top right.",
+            ));
+            continue;
+        }
+        let ease = k
+            .ease
+            .as_deref()
+            .map(|e| {
+                lookup(
+                    EASES,
+                    e,
+                    &format!("{}.ease", kpath),
+                    "invalid_ease",
+                    "ease",
+                    issues,
+                )
+            })
+            .unwrap_or(Some(Ease::Smooth));
+        let Some(ease) = ease else { continue };
+        if let Some(prev) = out.last()
+            && at < prev.at + prev.over
+        {
+            issues.push(Issue::new(
+                "overlapping_zoom",
+                format!("{}.at", kpath),
+                format!("This move starts at {}ms, before the previous one finishes at {}ms.", at.as_millis(), (prev.at + prev.over).as_millis()),
+                "Keyframes are measured from the clip start, in order, and each move must finish before the next starts.",
+            ));
+            continue;
+        }
+        if at >= clip_length {
+            issues.push(Issue::new(
+                "zoom_outside_clip",
+                format!("{}.at", kpath),
+                format!(
+                    "The move starts at {}ms, after the clip ends ({}ms).",
+                    at.as_millis(),
+                    clip_length.as_millis()
+                ),
+                "Zoom times are measured from the start of the clip, not the timeline.",
+            ));
+            continue;
+        }
+        out.push(ZoomKey {
+            at,
+            over,
+            scale,
+            center: k.center.map(|[x, y]| (x, y)),
+            ease,
+        });
+    }
+    out
+}
+
+fn resolve_text(
+    t: TextSpec,
+    path: &str,
+    duration: Duration,
+    issues: &mut Vec<Issue>,
+) -> Option<Text> {
+    let before = issues.len();
+    if t.text.trim().is_empty() {
+        issues.push(Issue::new(
+            "empty_text",
+            format!("{}.text", path),
+            "Text is empty.",
+            "Give it something to say.",
+        ));
+    }
+    let w = window(path, t.from, t.to, t.length, duration, issues);
+    let preset = lookup(
+        PRESETS,
+        t.preset.as_deref().unwrap_or("title"),
+        &format!("{}.preset", path),
+        "invalid_preset",
+        "preset",
+        issues,
+    );
+    let animate = lookup(
+        ANIMATIONS,
+        t.animate.as_deref().unwrap_or("fade"),
+        &format!("{}.animate", path),
+        "invalid_animate",
+        "animation",
+        issues,
+    );
+    let align = t.position.as_deref().and_then(|p| {
+        lookup(
+            POSITIONS,
+            p,
+            &format!("{}.position", path),
+            "invalid_position",
+            "position",
+            issues,
+        )
+    });
+    let color = t
+        .color
+        .as_deref()
+        .and_then(|c| ass_color(c, &format!("{}.color", path), issues));
+    let accent = t
+        .accent
+        .as_deref()
+        .and_then(|c| ass_color(c, &format!("{}.accent", path), issues));
+    if t.size == Some(0) {
+        issues.push(Issue::new(
+            "invalid_size",
+            format!("{}.size", path),
+            "size must be positive.",
+            "Font size in pixels of the output, e.g. 96.",
+        ));
+    }
+    if issues.len() > before {
+        return None;
+    }
+    let (start, length) = w?;
+    Some(Text {
+        text: t.text,
+        start,
+        length,
+        preset: preset?,
+        animate: animate?,
+        align,
+        color,
+        accent,
+        size: t.size,
+    })
+}
+
+fn resolve_audio(
+    a: AudioSpec,
+    path: &str,
+    base_dir: &Path,
+    probe: &dyn Fn(&Path) -> Result<MediaInfo, String>,
+    duration: Duration,
+    issues: &mut Vec<Issue>,
+) -> Option<AudioLayer> {
+    let before = issues.len();
+    let at = time(a.at.as_ref(), &format!("{}.at", path), issues).unwrap_or(Duration::ZERO);
+    let from = time(a.from.as_ref(), &format!("{}.from", path), issues).unwrap_or(Duration::ZERO);
+    let to = time(a.to.as_ref(), &format!("{}.to", path), issues);
+    let length = time(a.length.as_ref(), &format!("{}.length", path), issues);
+    let fade_in =
+        time(a.fade_in.as_ref(), &format!("{}.fade_in", path), issues).unwrap_or(Duration::ZERO);
+    let fade_out =
+        time(a.fade_out.as_ref(), &format!("{}.fade_out", path), issues).unwrap_or(Duration::ZERO);
+    let volume = a.volume.unwrap_or(1.0);
+    if !(0.0..=4.0).contains(&volume) {
+        issues.push(Issue::new(
+            "invalid_volume",
+            format!("{}.volume", path),
+            format!("Volume {} is out of range.", volume),
+            "Use 0 (silent) to 4; 1 is unchanged.",
+        ));
+    }
+    if at >= duration {
+        issues.push(Issue::new(
+            "outside_timeline",
+            format!("{}.at", path),
+            format!(
+                "Starts at {}ms, after the video ends ({}ms).",
+                at.as_millis(),
+                duration.as_millis()
+            ),
+            "`at` is measured from the start of the rendered video.",
+        ));
+    }
+
+    let (input, natural) = match (&a.source, &a.sfx) {
+        (Some(_), Some(_)) | (None, None) => {
+            issues.push(Issue::new(
+                "audio_kind",
+                path,
+                "An audio layer needs exactly one of `source` (a music or sound file) or `sfx`.",
+                format!(
+                    "Built-in sounds: {}.",
+                    SFX.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", ")
+                ),
+            ));
+            return None;
+        }
+        (None, Some(name)) => {
+            let sfx = lookup(
+                SFX,
+                name,
+                &format!("{}.sfx", path),
+                "invalid_sfx",
+                "sound effect",
+                issues,
+            )?;
+            (AudioInput::Sfx(sfx), Some(sfx.natural_length()))
+        }
+        (Some(source), None) => {
+            let file = base_dir.join(source);
+            if !file.is_file() {
+                issues.push(Issue::new(
+                    "source_not_found",
+                    format!("{}.source", path),
+                    format!("File not found: {}", file.display()),
+                    "Paths are relative to the timeline file's folder.",
+                ));
+                return None;
+            }
+            let natural = if a.looped {
+                None
+            } else {
+                match probe(&file) {
+                    Ok(info) => info.duration.map(|d| d.saturating_sub(from)),
+                    Err(e) => {
+                        issues.push(Issue::new(
+                            "unreadable_source",
+                            format!("{}.source", path),
+                            e,
+                            "Check that the file is audio ffmpeg can open.",
+                        ));
+                        return None;
+                    }
+                }
+            };
+            (
+                AudioInput::File {
+                    path: file,
+                    start: from,
+                    looped: a.looped,
+                },
+                natural,
+            )
+        }
+    };
+
+    let wanted = match (to, length) {
+        (Some(_), Some(_)) => {
+            issues.push(Issue::new(
+                "conflicting_range",
+                path,
+                "An audio layer takes `to` or `length`, not both.",
+                "Remove one of them.",
+            ));
+            return None;
+        }
+        (Some(to), None) => Some(to.saturating_sub(from)),
+        (None, len) => len,
+    };
+    let room = duration.saturating_sub(at);
+    let length = [wanted, natural, Some(room)]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(room);
+    if length.is_zero() && issues.len() == before {
+        issues.push(Issue::new(
+            "empty_range",
+            path,
+            "The audio layer has zero length.",
+            "Check `from`, `to`, and `length`.",
+        ));
+    }
+    if issues.len() > before {
+        return None;
+    }
+    Some(AudioLayer {
+        input,
+        at,
+        length,
+        volume,
+        fade_in: fade_in.min(length),
+        fade_out: fade_out.min(length),
+        duck: a.duck,
+    })
+}
+
+/// Resolve a `from` + `to`/`length` window on the timeline. With neither end,
+/// the window runs to the end of the video.
+fn window(
+    path: &str,
+    from: Option<TimeSpec>,
+    to: Option<TimeSpec>,
+    length: Option<TimeSpec>,
+    duration: Duration,
+    issues: &mut Vec<Issue>,
+) -> Option<(Duration, Duration)> {
+    let start = time(from.as_ref(), &format!("{}.from", path), issues).unwrap_or(Duration::ZERO);
+    let to = time(to.as_ref(), &format!("{}.to", path), issues);
+    let length = time(length.as_ref(), &format!("{}.length", path), issues);
+    let end = match (to, length) {
+        (Some(_), Some(_)) => {
+            issues.push(Issue::new(
+                "conflicting_range",
+                path,
+                "Use `to` or `length`, not both.",
+                "Remove one of them.",
+            ));
+            return None;
+        }
+        (Some(to), None) => to,
+        (None, Some(len)) => start + len,
+        (None, None) => duration,
+    };
+    if start >= duration {
+        issues.push(Issue::new(
+            "outside_timeline",
+            format!("{}.from", path),
+            format!("Starts at {}ms, after the video ends ({}ms).", start.as_millis(), duration.as_millis()),
+            "Times are measured from the start of the rendered video; check the total with --check.",
+        ));
+        return None;
+    }
+    if end <= start {
+        issues.push(Issue::new(
+            "empty_range",
+            path,
+            format!(
+                "The window from {}ms to {}ms is empty.",
+                start.as_millis(),
+                end.as_millis()
+            ),
+            "`to` must be after `from`.",
+        ));
+        return None;
+    }
+    Some((start, end.min(duration) - start))
+}
+
+fn time(value: Option<&TimeSpec>, path: &str, issues: &mut Vec<Issue>) -> Option<Duration> {
+    let parsed = match value? {
+        TimeSpec::Seconds(s) if *s >= 0.0 && s.is_finite() => {
+            Ok(Duration::from_millis((s * 1000.0).round() as u64))
+        }
+        TimeSpec::Seconds(s) => Err(format!("Negative time: {}", s)),
+        TimeSpec::Text(t) => parse_timespec(t.trim()),
+    };
+    parsed
+        .map_err(|e| {
+            issues.push(Issue::new(
+                "invalid_time",
+                path,
+                e,
+                "Use seconds (2.5) or a timespec: \"2.5s\", \"1500ms\", \"1m30s\", \"00:01:30.5\".",
+            ))
+        })
+        .ok()
+}
+
+fn lookup<T: Copy>(
+    table: &[(&str, T)],
+    name: &str,
+    path: &str,
+    code: &'static str,
+    what: &str,
+    issues: &mut Vec<Issue>,
+) -> Option<T> {
+    let found = table.iter().find(|(n, _)| *n == name).map(|(_, v)| *v);
+    if found.is_none() {
+        issues.push(Issue::new(
+            code,
+            path,
+            format!("Unknown {} '{}'.", what, name),
+            format!(
+                "Use one of: {}.",
+                table.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", ")
+            ),
+        ));
+    }
+    found
+}
+
+fn color(value: &str, path: &str, issues: &mut Vec<Issue>) -> String {
+    parse_ffmpeg_color(value, path)
+        .map_err(|e| {
+            issues.push(Issue::new(
+                "invalid_color",
+                path,
+                e,
+                "Use #RRGGBB, optionally with an alpha suffix: \"#D97757\", \"#000000@0.6\".",
+            ))
+        })
+        .unwrap_or_default()
+}
+
+/// Convert `#RRGGBB[@alpha]`, `white`, or `black` into an ASS color.
+fn ass_color(value: &str, path: &str, issues: &mut Vec<Issue>) -> Option<AssColor> {
+    let parsed = parse_ass_color(value);
+    if parsed.is_none() {
+        issues.push(Issue::new("invalid_color", path, format!("Invalid text color '{}'.", value), "Text colors are #RRGGBB, optionally with an alpha suffix (\"#FFFFFF@0.8\"), or white/black."));
+    }
+    parsed
+}
+
+pub fn parse_ass_color(value: &str) -> Option<AssColor> {
+    let (rgb, alpha) = match value.split_once('@') {
+        Some((rgb, a)) => (
+            rgb,
+            a.parse::<f64>().ok().filter(|a| (0.0..=1.0).contains(a))?,
+        ),
+        None => (value, 1.0),
+    };
+    let hex = match rgb.to_lowercase().as_str() {
+        "white" => "ffffff".to_string(),
+        "black" => "000000".to_string(),
+        other => other.strip_prefix('#')?.to_string(),
+    };
+    if hex.len() != 6 {
+        return None;
+    }
+    let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+    Some(AssColor {
+        r: byte(0)?,
+        g: byte(2)?,
+        b: byte(4)?,
+        alpha: ((1.0 - alpha) * 255.0).round() as u8,
+    })
+}
+
+fn parse_size(size: &str) -> Option<(u32, u32)> {
+    let (w, h) = size.split_once('x')?;
+    let (w, h): (u32, u32) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+    (w >= 16 && h >= 16 && w <= 7680 && h <= 7680 && w % 2 == 0 && h % 2 == 0).then_some((w, h))
+}
+
+/// Every field the timeline accepts, as a JSON Schema, for agents.
+pub const SCHEMA: &str = include_str!("timeline.schema.json");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn no_probe(_: &Path) -> Result<MediaInfo, String> {
+        Err("no media in this test".into())
+    }
+
+    fn resolve_str(json: &str) -> Result<Timeline, Vec<Issue>> {
+        resolve(parse(json).map_err(|i| vec![i])?, Path::new("."), &no_probe)
+    }
+
+    fn codes(json: &str) -> Vec<&'static str> {
+        resolve_str(json)
+            .unwrap_err()
+            .into_iter()
+            .map(|i| i.code)
+            .collect()
+    }
+
+    #[test]
+    fn color_clips_add_up_less_transition_overlap() {
+        let t = resolve_str(
+            r##"{"clips":[{"color":"#000000","length":"2s"},
+                         {"color":"#ffffff","length":3,"transition":{"type":"fade","length":"500ms"}}]}"##,
+        )
+        .unwrap();
+        assert_eq!(t.duration(), Duration::from_millis(4500));
+        assert_eq!((t.width, t.height, t.fps), (1920, 1080, 30));
+    }
+
+    #[test]
+    fn windows_default_to_the_end_of_the_video_and_are_clamped_to_it() {
+        let t = resolve_str(
+            r##"{"clips":[{"color":"#000000","length":"4s"}],
+                 "text":[{"text":"Hi","from":"1s"},{"text":"Long","from":"3s","length":"5s"}]}"##,
+        )
+        .unwrap();
+        assert_eq!(t.texts[0].length, Duration::from_secs(3));
+        assert_eq!(t.texts[1].length, Duration::from_secs(1));
+        assert_eq!(t.texts[0].preset, Preset::Title);
+        assert_eq!(t.texts[0].animate, Animate::Fade);
+    }
+
+    #[test]
+    fn every_problem_is_reported_at_once_with_its_path() {
+        let issues = resolve_str(
+            r##"{"clips":[{"color":"#000000","length":"2s"}],
+                 "text":[{"text":"A","from":"5s","preset":"huge"}],
+                 "audio":[{"sfx":"laser","at":1}],
+                 "effects":[{"type":"glitch","from":"1s","to":"0.5s"}]}"##,
+        )
+        .unwrap_err();
+        let paths: Vec<&str> = issues.iter().map(|i| i.path.as_str()).collect();
+        assert!(paths.contains(&"text[0].from"), "{:?}", paths);
+        assert!(paths.contains(&"text[0].preset"), "{:?}", paths);
+        assert!(paths.contains(&"audio[0].sfx"), "{:?}", paths);
+        assert!(paths.contains(&"effects[0]"), "{:?}", paths);
+        assert!(issues.iter().all(|i| !i.hint.is_empty()));
+    }
+
+    #[test]
+    fn unknown_fields_are_rejected_by_name() {
+        let issue =
+            parse(r##"{"clips":[{"color":"#000","length":1,"colour":"red"}]}"##).unwrap_err();
+        assert_eq!(issue.code, "invalid_json");
+        assert!(issue.message.contains("colour"), "{}", issue.message);
+    }
+
+    #[test]
+    fn zoom_keyframes_must_not_overlap_or_leave_the_clip() {
+        assert_eq!(
+            codes(
+                r##"{"clips":[{"color":"#000000","length":"3s","zoom":[{"at":"1s","scale":2,"over":"1s"},{"at":"1.5s","scale":1}]}]}"##
+            ),
+            vec!["overlapping_zoom"]
+        );
+        assert_eq!(
+            codes(
+                r##"{"clips":[{"color":"#000000","length":"3s","zoom":[{"at":"4s","scale":2}]}]}"##
+            ),
+            vec!["zoom_outside_clip"]
+        );
+        assert_eq!(
+            codes(
+                r##"{"clips":[{"color":"#000000","length":"3s","zoom":[{"at":"1s","scale":0.5}]}]}"##
+            ),
+            vec!["invalid_scale"]
+        );
+    }
+
+    #[test]
+    fn zoom_auto_is_flagged_for_the_renderer() {
+        let t = resolve_str(r##"{"clips":[{"color":"#000000","length":"3s","zoom":"auto"}]}"##)
+            .unwrap();
+        assert!(t.clips[0].auto_zoom);
+    }
+
+    #[test]
+    fn first_clip_cannot_have_a_transition() {
+        assert_eq!(
+            codes(
+                r##"{"clips":[{"color":"#000000","length":"3s","transition":{"type":"fade"}}]}"##
+            ),
+            vec!["transition_on_first_clip"]
+        );
+    }
+
+    #[test]
+    fn audio_layers_are_cut_to_the_end_of_the_video() {
+        let t = resolve_str(r##"{"clips":[{"color":"#000000","length":"3s"}],"audio":[{"sfx":"riser","at":"2.5s"}]}"##).unwrap();
+        assert_eq!(t.audio[0].length, Duration::from_millis(500));
+        assert_eq!(t.audio[0].input, AudioInput::Sfx(Sfx::Riser));
+    }
+
+    #[test]
+    fn missing_files_are_reported_relative_to_the_timeline() {
+        assert_eq!(
+            codes(r##"{"clips":[{"source":"nope.mp4"}]}"##),
+            vec!["source_not_found"]
+        );
+    }
+
+    #[test]
+    fn ass_colors_convert_from_hex_and_alpha() {
+        assert_eq!(
+            parse_ass_color("#D97757"),
+            Some(AssColor {
+                r: 0xD9,
+                g: 0x77,
+                b: 0x57,
+                alpha: 0
+            })
+        );
+        assert_eq!(parse_ass_color("black@0.5").map(|c| c.alpha), Some(128));
+        assert_eq!(parse_ass_color("red"), None);
+        assert_eq!(parse_ass_color("#12345"), None);
+    }
+
+    #[test]
+    fn schema_is_valid_json_and_names_every_top_level_field() {
+        let schema: serde_json::Value = serde_json::from_str(SCHEMA).unwrap();
+        for field in [
+            "size",
+            "fps",
+            "background",
+            "font",
+            "clips",
+            "text",
+            "bars",
+            "audio",
+            "effects",
+        ] {
+            assert!(
+                schema["properties"].get(field).is_some(),
+                "schema lacks {}",
+                field
+            );
+        }
+    }
+}

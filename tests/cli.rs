@@ -636,3 +636,116 @@ fn help_subcommand_describes_the_label_command_and_spec() {
     assert!(stdout.contains("position=top|bottom"));
     assert!(stdout.contains("background=<COLOR>"));
 }
+
+/// Length of a media file in milliseconds, read with ffprobe.
+fn media_length_ms(path: &std::path::Path) -> u64 {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .expect("ffprobe should run");
+    let secs: f64 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+    (secs * 1000.0).round() as u64
+}
+
+/// One timeline exercising every layer kind renders to a video of the
+/// timeline's length, with both streams, beside the timeline file.
+#[test]
+fn render_end_to_end_with_every_layer() {
+    let dir = std::env::temp_dir().join("vidcapture_render_e2e_every_layer");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    create_test_video(&dir.join("demo.mp4"), 4);
+    std::fs::write(
+        dir.join("trailer.json"),
+        r##"{
+          "size": "320x240",
+          "clips": [
+            {"color": "#000000", "length": "1s"},
+            {"source": "demo.mp4", "from": "1s", "to": "3s",
+             "zoom": [{"at": "0.2s", "scale": 2, "center": [0.3, 0.3]}],
+             "transition": {"type": "fade", "length": "0.5s"}}
+          ],
+          "text": [
+            {"text": "Hello {world}", "preset": "hero", "animate": "typewriter", "length": 1},
+            {"text": "Lower", "preset": "lower-third", "animate": "slide-left", "from": 1}
+          ],
+          "bars": [{"position": "bottom", "from": 1, "animate": "slide"}],
+          "audio": [{"sfx": "riser", "length": 1, "duck": true}, {"sfx": "hit", "at": 1}],
+          "effects": [{"type": "glitch", "from": 1, "length": 0.2}, {"type": "shake", "from": 2}]
+        }"##,
+    )
+    .unwrap();
+
+    let result = vidcapture(&["render", dir.join("trailer.json").to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "render should succeed, stderr: {}", stderr);
+
+    let output = dir.join("trailer.mp4");
+    assert!(stderr.contains(&format!("Rendered 2.5s to {}", output.display())), "{}", stderr);
+    let length = media_length_ms(&output);
+    assert!((2450..=2600).contains(&length), "rendered length {}ms", length);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// --check prints a JSON report naming every problem's path, and fails.
+#[test]
+fn render_check_reports_problems_as_json() {
+    let dir = std::env::temp_dir().join("vidcapture_render_e2e_check");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let timeline = dir.join("bad.json");
+    std::fs::write(
+        &timeline,
+        r##"{"clips":[{"color":"#000000","length":2}],"text":[{"text":"x","preset":"giant"}],"audio":[{"sfx":"whoosh","at":5}]}"##,
+    )
+    .unwrap();
+
+    let result = vidcapture(&["render", timeline.to_str().unwrap(), "--check"]);
+    assert!(!result.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).expect("stdout is JSON");
+    assert_eq!(report["ok"], false);
+    let paths: Vec<&str> = report["errors"].as_array().unwrap().iter().map(|e| e["path"].as_str().unwrap()).collect();
+    assert_eq!(paths, vec!["text[0].preset", "audio[0].at"]);
+    assert!(!dir.join("bad.mp4").exists(), "--check must not render");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn render_schema_prints_json_schema() {
+    let result = vidcapture(&["render", "--schema"]);
+    assert!(result.status.success());
+    let schema: serde_json::Value = serde_json::from_slice(&result.stdout).expect("schema is JSON");
+    assert_eq!(schema["required"][0], "clips");
+}
+
+/// `zoom` follows a moving square and prints keyframes centered on it.
+#[test]
+fn zoom_prints_keyframes_that_follow_activity() {
+    let dir = std::env::temp_dir().join("vidcapture_zoom_e2e_follow");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("activity.mp4");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-y", "-f", "lavfi", "-i", "color=c=white:s=320x180:d=5",
+            "-f", "lavfi", "-i", "color=c=black:s=8x8",
+            "-filter_complex", "[0][1]overlay=x='if(between(t,2,3),40+20*(t-2),40)':y=130:shortest=1",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", source.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let result = vidcapture(&["zoom", source.to_str().unwrap()]);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let keys: serde_json::Value = serde_json::from_slice(&result.stdout).expect("stdout is JSON");
+    let center = &keys[0]["center"];
+    assert!(center[0].as_f64().unwrap() < 0.5 && center[1].as_f64().unwrap() > 0.5, "{}", keys);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

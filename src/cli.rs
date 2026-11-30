@@ -23,6 +23,10 @@ pub enum Command {
     Cut(CutArgs),
     /// Draw timed text labels onto an existing video file
     Label(LabelArgs),
+    /// Render a trailer from a timeline JSON file (clips, text, bars, audio, zoom)
+    Render(RenderArgs),
+    /// Print zoom keyframes that follow the activity in a video
+    Zoom(ZoomArgs),
     /// Show help with setup instructions
     Help,
 }
@@ -74,6 +78,68 @@ pub struct CutArgs {
     /// Show ffmpeg output
     #[arg(short, long)]
     pub verbose: bool,
+}
+
+#[derive(Parser, Debug, Clone)]
+pub struct RenderArgs {
+    /// Path to the timeline JSON file
+    #[arg(required_unless_present = "schema")]
+    pub timeline: Option<PathBuf>,
+
+    /// Validate the timeline and print a JSON report, without rendering
+    #[arg(long, conflicts_with = "preview")]
+    pub check: bool,
+
+    /// Render a fast low-resolution preview and a contact sheet of frames
+    #[arg(long)]
+    pub preview: bool,
+
+    /// Print the timeline's JSON Schema
+    #[arg(long, conflicts_with_all = ["check", "preview"])]
+    pub schema: bool,
+
+    /// Output file or directory
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
+
+    /// Show ffmpeg output
+    #[arg(short, long)]
+    pub verbose: bool,
+}
+
+#[derive(Parser, Debug, Clone)]
+pub struct ZoomArgs {
+    /// Path to the video to follow
+    pub source: PathBuf,
+
+    /// Start of the range, as the clip's `from` (default: 0s)
+    #[arg(short, long, value_parser = parse_timespec, default_value = "0s")]
+    pub from: Duration,
+
+    /// End of the range (default: end of the video; conflicts with --length)
+    #[arg(short, long, value_parser = parse_positive_timespec, conflicts_with = "length")]
+    pub to: Option<Duration>,
+
+    /// Length of the range (conflicts with --to)
+    #[arg(short, long, value_parser = parse_positive_timespec, conflicts_with = "to")]
+    pub length: Option<Duration>,
+
+    /// Show ffmpeg output
+    #[arg(short, long)]
+    pub verbose: bool,
+}
+
+impl ZoomArgs {
+    /// The range to analyse, given the source's length when neither end is set.
+    pub fn validate_range(&self, source_length: Duration) -> Result<CutRange, String> {
+        let to = match (self.to, self.length) {
+            (None, None) => Some(source_length),
+            (to, _) => to,
+        };
+        let (start, length) =
+            resolve_start_and_length(self.from, to, self.length, &RangeSpelling::CUT_FLAGS)?;
+        Ok(CutRange { start, length })
+    }
 }
 
 /// Validated cut range: a start offset and a length.
@@ -378,7 +444,7 @@ fn parse_label_position(value: &str) -> Result<LabelPosition, String> {
 /// The charset is restricted rather than fully parsed. That is enough to catch
 /// typos, and it keeps a label spec from smuggling `:` or `'` into the
 /// filtergraph, where they would be read as filter syntax rather than a color.
-fn parse_ffmpeg_color(value: &str, key: &str) -> Result<String, String> {
+pub(crate) fn parse_ffmpeg_color(value: &str, key: &str) -> Result<String, String> {
     if value.is_empty() {
         return Err(format!("{}= must not be empty", key));
     }

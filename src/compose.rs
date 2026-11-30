@@ -1,0 +1,853 @@
+//! Compose: compiles a validated [`Timeline`] into one ffmpeg command and the
+//! ASS subtitle document its text is drawn from.
+//!
+//! Pure functions only: nothing here runs ffmpeg or touches the filesystem, so
+//! every command shape is testable on any host. The ffmpeg behaviour these
+//! filters rely on is recorded in the skill's `references/trailer-render.md`.
+
+use std::fmt::Write as _;
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
+
+use crate::ffmpeg::{escape_filter_value, format_seconds};
+use crate::timeline::{
+    Animate, AssColor, AudioInput, AudioLayer, BarPosition, ClipInput, Ease, EffectKind, Fit,
+    Preset, Sfx, Text, Timeline, ZoomKey,
+};
+
+/// Rendering quality: the final file, or a quick low-resolution check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quality {
+    Final,
+    Preview,
+}
+
+/// Height a preview is scaled to.
+const PREVIEW_HEIGHT: u32 = 360;
+const PREVIEW_FPS: u32 = 15;
+const AUDIO_FORMAT: &str = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo";
+
+/// Build the ffmpeg command that renders `timeline` to `output`.
+///
+/// `ass_path` is where the caller wrote [`build_ass`]'s document; `None` when
+/// the timeline has no text.
+pub fn build_render_command(
+    timeline: &Timeline,
+    ass_path: Option<&Path>,
+    output: &Path,
+    quality: Quality,
+) -> Command {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-y", "-hide_banner"]);
+
+    let mut next_input = 0usize;
+    let mut clip_inputs = Vec::new();
+    for clip in &timeline.clips {
+        let length = format_seconds(clip.length);
+        match &clip.input {
+            ClipInput::Video { path, start, .. } => {
+                cmd.args(["-ss", &format_seconds(*start), "-t", &length])
+                    .arg("-i")
+                    .arg(path);
+            }
+            ClipInput::Image { path } => {
+                cmd.args([
+                    "-loop",
+                    "1",
+                    "-framerate",
+                    &timeline.fps.to_string(),
+                    "-t",
+                    &length,
+                ])
+                .arg("-i")
+                .arg(path);
+            }
+            ClipInput::Color { .. } => {
+                clip_inputs.push(None);
+                continue;
+            }
+        }
+        clip_inputs.push(Some(next_input));
+        next_input += 1;
+    }
+
+    let mut audio_inputs = Vec::new();
+    for layer in &timeline.audio {
+        match &layer.input {
+            AudioInput::File {
+                path,
+                start,
+                looped,
+            } => {
+                if *looped {
+                    cmd.args(["-stream_loop", "-1"]);
+                }
+                cmd.args([
+                    "-ss",
+                    &format_seconds(*start),
+                    "-t",
+                    &format_seconds(layer.length),
+                ])
+                .arg("-i")
+                .arg(path);
+                audio_inputs.push(Some(next_input));
+                next_input += 1;
+            }
+            AudioInput::Sfx(_) => audio_inputs.push(None),
+        }
+    }
+
+    let graph = build_render_filter(timeline, &clip_inputs, &audio_inputs, ass_path, quality);
+    cmd.arg("-filter_complex").arg(graph);
+    cmd.args(["-map", "[vout]", "-map", "[aout]"]);
+
+    let (preset, crf) = match quality {
+        Quality::Final => ("veryfast", "20"),
+        Quality::Preview => ("ultrafast", "30"),
+    };
+    cmd.args([
+        "-c:v", "libx264", "-preset", preset, "-crf", crf, "-pix_fmt", "yuv420p",
+    ]);
+    cmd.args(["-c:a", "aac", "-b:a", "192k"]);
+    cmd.args(["-t", &format_seconds(timeline.duration())]);
+    cmd.args(["-movflags", "+faststart"]);
+    cmd.arg(output);
+    cmd
+}
+
+/// The whole `-filter_complex` graph: clips joined into `[vout]`/`[aout]`.
+///
+/// `clip_inputs` and `audio_inputs` give the ffmpeg input index of each clip
+/// and audio layer, `None` for the ones generated inside the graph.
+///
+/// shortcut: the graph is passed inline; a timeline with hundreds of layers
+/// could pass Windows' 32k command-line limit, then switch to a script file.
+pub fn build_render_filter(
+    t: &Timeline,
+    clip_inputs: &[Option<usize>],
+    audio_inputs: &[Option<usize>],
+    ass_path: Option<&Path>,
+    quality: Quality,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let (w, h, fps) = (t.width, t.height, t.fps);
+    let total = format_seconds(t.duration());
+
+    // Each clip becomes [v<i>] and [a<i>], already at the output's size,
+    // frame rate, and audio format.
+    for (i, clip) in t.clips.iter().enumerate() {
+        let length = format_seconds(clip.length);
+        let source = match (&clip.input, clip_inputs[i]) {
+            (ClipInput::Color { color }, _) => {
+                format!("color=c={}:s={}x{}:r={}:d={}", color, w, h, fps, length)
+            }
+            (_, Some(k)) => {
+                let fit = match clip.fit {
+                    Fit::Contain => format!(
+                        "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color={}",
+                        t.background
+                    ),
+                    Fit::Cover => {
+                        format!("scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}")
+                    }
+                };
+                format!("[{}:v]{},fps={}", k, fit, fps)
+            }
+            (_, None) => unreachable!("file clips always have an input"),
+        };
+        parts.push(format!(
+            "{},setsar=1,format=yuv420p{}[v{}]",
+            source,
+            zoom_filter(&clip.zoom, w, h),
+            i
+        ));
+
+        let audio = match (&clip.input, clip_inputs[i]) {
+            (
+                ClipInput::Video {
+                    has_audio: true, ..
+                },
+                Some(k),
+            ) => {
+                format!("[{}:a]{},volume={},apad", k, AUDIO_FORMAT, clip.volume)
+            }
+            _ => format!("anullsrc=r=48000:cl=stereo,{}", AUDIO_FORMAT),
+        };
+        parts.push(format!("{},atrim=duration={}[a{}]", audio, length, i));
+    }
+
+    // Join the clips in order: xfade/acrossfade where a transition overlaps
+    // two clips, concat otherwise.
+    let mut joined = Duration::ZERO;
+    let (mut v, mut a) = ("v0".to_string(), "a0".to_string());
+    for (i, clip) in t.clips.iter().enumerate() {
+        if i == 0 {
+            joined = clip.length;
+            continue;
+        }
+        let (nv, na) = (format!("vj{}", i), format!("aj{}", i));
+        match clip.transition {
+            Some(tr) => {
+                parts.push(format!(
+                    "[{v}][v{i}]xfade=transition={}:duration={}:offset={}[{nv}]",
+                    tr.kind,
+                    format_seconds(tr.length),
+                    format_seconds(joined - tr.length)
+                ));
+                parts.push(format!(
+                    "[{a}][a{i}]acrossfade=d={}[{na}]",
+                    format_seconds(tr.length)
+                ));
+                joined = joined + clip.length - tr.length;
+            }
+            None => {
+                parts.push(format!(
+                    "[{v}][{a}][v{i}][a{i}]concat=n=2:v=1:a=1[{nv}][{na}]"
+                ));
+                joined += clip.length;
+            }
+        }
+        (v, a) = (nv, na);
+    }
+
+    // Bars: a color strip overlaid for its window.
+    for (j, bar) in t.bars.iter().enumerate() {
+        let y = match bar.position {
+            BarPosition::Top => "0".to_string(),
+            BarPosition::Center => format!("{}", (h - bar.height) / 2),
+            BarPosition::Bottom => format!("{}", h - bar.height),
+        };
+        let (a0, a1) = (
+            bar.start.as_secs_f64(),
+            (bar.start + bar.length).as_secs_f64(),
+        );
+        let x = if bar.slide {
+            let d = (bar.length.as_secs_f64() / 3.0).min(0.35);
+            let enter = ease(Ease::Smooth, &progress(a0, d));
+            let leave = ease(Ease::Smooth, &progress(a1 - d, d));
+            format!("'if(lt(t,{a0:.3}+{d:.3}),-W+W*{enter},W*{leave})'")
+        } else {
+            "0".to_string()
+        };
+        parts.push(format!(
+            "color=c={}:s={}x{}:r={}:d={},format=rgba[bar{}]",
+            bar.color, w, bar.height, fps, total, j
+        ));
+        let nv = format!("vb{}", j);
+        parts.push(format!(
+            "[{v}][bar{j}]overlay=x={x}:y={y}:enable='between(t,{a0:.3},{a1:.3})'[{nv}]"
+        ));
+        v = nv;
+    }
+
+    // Text, then effects over everything, then the output format.
+    let mut chain = Vec::new();
+    if let Some(ass) = ass_path {
+        chain.push(format!(
+            "ass=filename={}",
+            escape_filter_value(&ass.to_string_lossy())
+        ));
+    }
+    for e in &t.effects {
+        let (a0, a1) = (e.start.as_secs_f64(), (e.start + e.length).as_secs_f64());
+        let on = format!("enable='between(t,{a0:.3},{a1:.3})'");
+        chain.push(match e.kind {
+            EffectKind::Glitch => {
+                let s = (w / 120).max(2);
+                format!("rgbashift=rh=-{s}:bh={s}:{on},noise=alls=40:allf=t:{on}")
+            }
+            // shortcut: crop cannot be gated by `enable`, so shake trims a 1%
+            // border from the whole video and moves only inside its window.
+            EffectKind::Shake => {
+                let m = (w / 100).max(2);
+                format!(
+                    "crop=w=iw-{d}:h=ih-{d}:x='{m}+{m}*sin(t*53)*between(t,{a0:.3},{a1:.3})':y='{m}+{m}*cos(t*47)*between(t,{a0:.3},{a1:.3})',scale={w}:{h}",
+                    d = 2 * m
+                )
+            }
+            EffectKind::Flash => format!(
+                "eq=brightness='0.6*(1-clip((t-{a0:.3})/{:.3},0,1))':eval=frame:{on}",
+                e.length.as_secs_f64()
+            ),
+            EffectKind::Vignette => format!("vignette=angle=PI/4:{on}"),
+            EffectKind::Grain => format!("noise=alls=18:allf=t+u:{on}"),
+            EffectKind::Blur => format!("gblur=sigma=20:{on}"),
+            EffectKind::Mono => format!("hue=s=0:{on}"),
+        });
+    }
+    if quality == Quality::Preview {
+        chain.push(format!("scale=-2:{},fps={}", PREVIEW_HEIGHT, PREVIEW_FPS));
+    }
+    chain.push("format=yuv420p".to_string());
+    parts.push(format!("[{v}]{}[vout]", chain.join(",")));
+
+    // Audio: every layer padded to the full length, music ducked under the rest.
+    let (mut plain, mut ducked) = (vec![a], Vec::new());
+    for (j, layer) in t.audio.iter().enumerate() {
+        let label = format!("l{}", j);
+        audio_layer(&mut parts, layer, audio_inputs[j], &total, &label);
+        if layer.duck {
+            ducked.push(label)
+        } else {
+            plain.push(label)
+        }
+    }
+    let foreground = mix(&mut parts, &plain, "fg");
+    let mixed = if ducked.is_empty() {
+        foreground
+    } else {
+        let music = mix(&mut parts, &ducked, "music");
+        parts.push(format!("[{foreground}]asplit=2[fgmix][key]"));
+        parts.push(format!(
+            "[{music}][key]sidechaincompress=threshold=0.03:ratio=6:attack=20:release=300[ducked]"
+        ));
+        parts.push("[fgmix][ducked]amix=inputs=2:duration=first:normalize=0[mixed]".to_string());
+        "mixed".to_string()
+    };
+    // normalize=0 keeps every layer at its own volume, so stop the sum clipping.
+    parts.push(format!("[{mixed}]alimiter=limit=0.95:level=0[aout]"));
+
+    parts.join(";")
+}
+
+/// Mix `labels` into one stream named `name`; a single label passes through.
+fn mix(parts: &mut Vec<String>, labels: &[String], name: &str) -> String {
+    if labels.len() == 1 {
+        return labels[0].clone();
+    }
+    let inputs: String = labels.iter().map(|l| format!("[{}]", l)).collect();
+    parts.push(format!(
+        "{inputs}amix=inputs={}:duration=first:normalize=0[{name}]",
+        labels.len()
+    ));
+    name.to_string()
+}
+
+/// One audio layer as `[label]`: its source, volume and fades, preceded by
+/// silence up to its start and padded to the timeline's length.
+///
+/// The silence is concatenated rather than added with `adelay`: in ffmpeg 6.1
+/// `adelay` right after a generated source (`aevalsrc`, `sine`) let the sound
+/// through undelayed.
+fn audio_layer(
+    parts: &mut Vec<String>,
+    layer: &AudioLayer,
+    input: Option<usize>,
+    total: &str,
+    label: &str,
+) {
+    let len = layer.length.as_secs_f64();
+    let source = match (&layer.input, input) {
+        (AudioInput::File { .. }, Some(k)) => format!("[{}:a]{}", k, AUDIO_FORMAT),
+        (AudioInput::Sfx(sfx), _) => format!("{},{}", sfx_source(*sfx, len), AUDIO_FORMAT),
+        (AudioInput::File { .. }, None) => unreachable!("file layers always have an input"),
+    };
+    let mut chain = format!(
+        "{},atrim=duration={:.3},volume={}",
+        source, len, layer.volume
+    );
+    if !layer.fade_in.is_zero() {
+        write!(chain, ",afade=t=in:d={}", format_seconds(layer.fade_in)).unwrap();
+    }
+    if !layer.fade_out.is_zero() {
+        write!(
+            chain,
+            ",afade=t=out:st={}:d={}",
+            format_seconds(layer.length - layer.fade_out),
+            format_seconds(layer.fade_out)
+        )
+        .unwrap();
+    }
+    let pad = format!("apad,atrim=duration={}[{}]", total, label);
+    if layer.at.is_zero() {
+        parts.push(format!("{},{}", chain, pad));
+    } else {
+        parts.push(format!("{}[{}body]", chain, label));
+        parts.push(format!(
+            "anullsrc=r=48000:cl=stereo:d={},{}[{}lead]",
+            format_seconds(layer.at),
+            AUDIO_FORMAT,
+            label
+        ));
+        parts.push(format!(
+            "[{label}lead][{label}body]concat=n=2:v=0:a=1,{pad}"
+        ));
+    }
+}
+
+/// A built-in sound effect, synthesised so no audio files ship with the tool.
+pub fn sfx_source(sfx: Sfx, len: f64) -> String {
+    match sfx {
+        Sfx::Whoosh => format!(
+            "anoisesrc=d={len:.3}:c=pink:r=48000:a=1,highpass=f=400,lowpass=f=6000,volume=3,afade=t=in:d={:.3}:curve=exp,afade=t=out:st={:.3}:d={:.3}",
+            len * 0.6,
+            len * 0.6,
+            len * 0.4
+        ),
+        Sfx::Hit => format!(
+            "aevalsrc=exprs='0.9*sin(2*PI*55*t)*exp(-5*t)+0.4*(random(0)*2-1)*exp(-25*t)':s=48000:d={len:.3}"
+        ),
+        Sfx::Boom => format!(
+            "aevalsrc=exprs='0.9*sin(2*PI*(38+30*exp(-3*t))*t)*exp(-1.8*t)':s=48000:d={len:.3}"
+        ),
+        Sfx::Riser => format!(
+            "aevalsrc=exprs='(0.5*sin(2*PI*(150*t+500*t*t/{len:.3}))+0.25*(random(0)*2-1))*pow(t/{len:.3},2)':s=48000:d={len:.3}"
+        ),
+        Sfx::Click => {
+            format!("aevalsrc=exprs='0.8*sin(2*PI*1800*t)*exp(-150*t)':s=48000:d={len:.3}")
+        }
+    }
+}
+
+/// `p`, the progress of a move starting at `start` lasting `over` seconds,
+/// clamped to 0..1.
+fn progress(start: f64, over: f64) -> String {
+    if over <= 0.0 {
+        format!("gte(t,{start:.3})")
+    } else {
+        format!("clip((t-{start:.3})/{over:.3},0,1)")
+    }
+}
+
+/// Apply `ease` to the progress expression `p`.
+fn ease(ease: Ease, p: &str) -> String {
+    match ease {
+        Ease::Linear => p.to_string(),
+        // smootherstep: 6p^5 - 15p^4 + 10p^3
+        Ease::Smooth => format!("(pow({p},3)*({p}*(6*{p}-15)+10))"),
+        // ease-out cubic: 1 - (1-p)^3
+        Ease::Snap => format!("(1-pow(1-{p},3))"),
+    }
+}
+
+/// The zoom of a clip as per-frame `scale` + `crop`.
+///
+/// Each keyframe adds its change in scale (and center) times its eased
+/// progress, so the expression is a sum rather than nested ifs. `crop` sizes
+/// are evaluated once, so the zoom is a per-frame scale cropped back to a fixed
+/// size, and the crop offset is computed from the zoom itself: after a
+/// per-frame scale, `crop` still sees the first frame's `iw`.
+pub fn zoom_filter(keys: &[ZoomKey], w: u32, h: u32) -> String {
+    if keys.is_empty() {
+        return String::new();
+    }
+    let (mut z, mut cx, mut cy) = ("1".to_string(), "0.5".to_string(), "0.5".to_string());
+    let (mut scale, mut center) = (1.0, (0.5, 0.5));
+    for k in keys {
+        let e = ease(k.ease, &progress(k.at.as_secs_f64(), k.over.as_secs_f64()));
+        if k.scale != scale {
+            write!(z, "+{:.4}*{}", k.scale - scale, e).unwrap();
+            scale = k.scale;
+        }
+        if let Some((x, y)) = k.center {
+            if x != center.0 {
+                write!(cx, "+{:.4}*{}", x - center.0, e).unwrap();
+            }
+            if y != center.1 {
+                write!(cy, "+{:.4}*{}", y - center.1, e).unwrap();
+            }
+            center = (x, y);
+        }
+    }
+    let sw = format!("trunc({w}*({z})/2)*2");
+    let sh = format!("trunc({h}*({z})/2)*2");
+    format!(
+        ",scale=w='{sw}':h='{sh}':eval=frame,crop={w}:{h}:'clip(({cx})*{sw}-{w}/2,0,{sw}-{w})':'clip(({cy})*{sh}-{h}/2,0,{sh}-{h})'"
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Text: an ASS document drawn by libass
+// ---------------------------------------------------------------------------
+
+struct Style {
+    size: f64,
+    bold: bool,
+    align: u8,
+    /// BorderStyle 3 draws an opaque box in the outline color.
+    boxed: bool,
+    outline: f64,
+    shadow: f64,
+    spacing: f64,
+    margin_x: f64,
+    margin_y: f64,
+    accent: AssColor,
+}
+
+const WHITE: AssColor = AssColor {
+    r: 255,
+    g: 255,
+    b: 255,
+    alpha: 0,
+};
+const ACCENT: AssColor = AssColor {
+    r: 0xD9,
+    g: 0x77,
+    b: 0x57,
+    alpha: 0,
+};
+const DARK_BOX: AssColor = AssColor {
+    r: 0,
+    g: 0,
+    b: 0,
+    alpha: 0x60,
+};
+
+/// Sizes are fractions of the frame height (margins of width for x), so a
+/// preset looks the same at any resolution.
+fn style(preset: Preset) -> Style {
+    let base = Style {
+        size: 0.085,
+        bold: true,
+        align: 5,
+        boxed: false,
+        outline: 0.0,
+        shadow: 0.004,
+        spacing: 0.0,
+        margin_x: 0.06,
+        margin_y: 0.08,
+        accent: ACCENT,
+    };
+    match preset {
+        Preset::Hero => Style {
+            size: 0.13,
+            shadow: 0.006,
+            ..base
+        },
+        Preset::Title => base,
+        Preset::Subtitle => Style {
+            size: 0.05,
+            bold: false,
+            align: 2,
+            shadow: 0.003,
+            margin_y: 0.3,
+            ..base
+        },
+        Preset::LowerThird => Style {
+            size: 0.045,
+            align: 1,
+            boxed: true,
+            outline: 0.015,
+            shadow: 0.0,
+            margin_y: 0.12,
+            ..base
+        },
+        Preset::Caption => Style {
+            size: 0.04,
+            bold: false,
+            align: 2,
+            boxed: true,
+            outline: 0.012,
+            shadow: 0.0,
+            margin_y: 0.07,
+            accent: DARK_BOX,
+            ..base
+        },
+        Preset::Kicker => Style {
+            size: 0.032,
+            align: 8,
+            shadow: 0.002,
+            spacing: 0.006,
+            ..base
+        },
+    }
+}
+
+fn ass_color(c: AssColor) -> String {
+    format!("&H{:02X}{:02X}{:02X}{:02X}", c.alpha, c.b, c.g, c.r)
+}
+
+fn ass_time(d: Duration) -> String {
+    let cs = d.as_millis() / 10;
+    format!(
+        "{}:{:02}:{:02}.{:02}",
+        cs / 360_000,
+        cs / 6000 % 60,
+        cs / 100 % 60,
+        cs % 100
+    )
+}
+
+/// Escape text for an ASS event: braces would open an override block, and a
+/// backslash before N, n, or h would become a line break or hard space.
+pub fn escape_ass_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '{' => out.push_str("\\{"),
+            '}' => out.push_str("\\}"),
+            // A word joiner after the backslash keeps it literal and invisible.
+            '\\' => out.push_str("\\\u{2060}"),
+            '\n' => out.push_str("\\N"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// The ASS document for every text item on the timeline.
+pub fn build_ass(t: &Timeline) -> String {
+    let (w, h) = (t.width as f64, t.height as f64);
+    let mut doc = format!(
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: {}\nPlayResY: {}\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\n\
+         Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n",
+        t.width, t.height
+    );
+    for (name, preset) in crate::timeline::PRESETS {
+        let s = style(*preset);
+        writeln!(
+            doc,
+            "Style: {},{},{:.0},{},{},{},&H60000000,{},0,0,0,100,100,{:.1},0,{},{:.1},{:.1},{},{:.0},{:.0},{:.0},1",
+            name,
+            t.font,
+            s.size * h,
+            ass_color(WHITE),
+            ass_color(WHITE),
+            ass_color(s.accent),
+            if s.bold { -1 } else { 0 },
+            s.spacing * h,
+            if s.boxed { 3 } else { 1 },
+            s.outline * h,
+            s.shadow * h,
+            s.align,
+            s.margin_x * w,
+            s.margin_x * w,
+            s.margin_y * h
+        )
+        .unwrap();
+    }
+    doc.push_str("\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n");
+    for text in &t.texts {
+        for (start, end, body) in text_events(text, w, h) {
+            let name = crate::timeline::PRESETS
+                .iter()
+                .find(|(_, p)| *p == text.preset)
+                .unwrap()
+                .0;
+            writeln!(
+                doc,
+                "Dialogue: 1,{},{},{},,0,0,0,,{}",
+                ass_time(start),
+                ass_time(end),
+                name,
+                body
+            )
+            .unwrap();
+        }
+    }
+    doc
+}
+
+/// One text item as ASS events. Most are a single event; a typewriter is one
+/// event per revealed character, the rest of the text kept invisible so the
+/// line does not move as it grows.
+fn text_events(text: &Text, w: f64, h: f64) -> Vec<(Duration, Duration, String)> {
+    let s = style(text.preset);
+    let align = text.align.unwrap_or(s.align);
+    let len_ms = text.length.as_millis() as u64;
+    let fade_out = (len_ms / 4).min(200);
+    let base_color = text.color.unwrap_or(WHITE);
+
+    let mut tags = format!("\\an{}", align);
+    if let Some(c) = text.color {
+        write!(
+            tags,
+            "\\1c&H{:02X}{:02X}{:02X}&\\1a&H{:02X}&",
+            c.b, c.g, c.r, c.alpha
+        )
+        .unwrap();
+    }
+    if let Some(a) = text.accent {
+        write!(
+            tags,
+            "\\3c&H{:02X}{:02X}{:02X}&\\3a&H{:02X}&",
+            a.b, a.g, a.r, a.alpha
+        )
+        .unwrap();
+        if !s.boxed {
+            write!(tags, "\\bord{:.1}", 0.004 * h).unwrap();
+        }
+    }
+    if let Some(size) = text.size {
+        write!(tags, "\\fs{}", size).unwrap();
+    }
+
+    // Where libass anchors the text for this alignment, for \move.
+    let ax = match align % 3 {
+        1 => s.margin_x * w,
+        2 => w / 2.0,
+        _ => w - s.margin_x * w,
+    };
+    let ay = match (align - 1) / 3 {
+        0 => h - s.margin_y * h,
+        1 => h / 2.0,
+        _ => s.margin_y * h,
+    };
+    let base = format!(
+        "&H{:02X}{:02X}{:02X}&",
+        base_color.b, base_color.g, base_color.r
+    );
+
+    let anim = match text.animate {
+        Animate::None => String::new(),
+        Animate::Fade => format!("\\fad(250,{fade_out})"),
+        Animate::Pop => format!(
+            "\\fad(100,{fade_out})\\fscx50\\fscy50\\t(0,220,\\fscx108\\fscy108)\\t(220,320,\\fscx100\\fscy100)"
+        ),
+        Animate::ZoomOut => {
+            format!("\\fad(150,{fade_out})\\fscx150\\fscy150\\t(0,450,0.5,\\fscx100\\fscy100)")
+        }
+        Animate::Focus => format!("\\fad(150,{fade_out})\\blur18\\t(0,400,\\blur0)"),
+        Animate::Glitch => format!(
+            "\\fad(0,{fade_out})\\t(0,70,\\fax0.35\\1c&HFFFF00&\\fscx110)\\t(70,140,\\fax-0.25\\1c&H0000FF&\\fscx95)\\t(140,210,\\fax0\\1c{base}\\fscx100)"
+        ),
+        Animate::SlideUp => format!(
+            "\\fad(200,{fade_out})\\move({ax:.0},{:.0},{ax:.0},{ay:.0},0,350)",
+            ay + 0.05 * h
+        ),
+        Animate::SlideLeft => format!(
+            "\\fad(200,{fade_out})\\move({:.0},{ay:.0},{ax:.0},{ay:.0},0,350)",
+            ax + 0.08 * w
+        ),
+        Animate::Typewriter => format!("\\fad(0,{fade_out})"),
+    };
+
+    let end = text.start + text.length;
+    if text.animate != Animate::Typewriter {
+        return vec![(
+            text.start,
+            end,
+            format!("{{{}{}}}{}", tags, anim, escape_ass_text(&text.text)),
+        )];
+    }
+
+    let chars: Vec<char> = text.text.chars().collect();
+    let step = Duration::from_millis((len_ms * 6 / 10 / chars.len().max(1) as u64).clamp(1, 60));
+    (1..=chars.len())
+        .map(|n| {
+            let shown: String = chars[..n].iter().collect();
+            let hidden: String = chars[n..].iter().collect();
+            let from = text.start + step * (n as u32 - 1);
+            let to = if n == chars.len() { end } else { from + step };
+            // Only the last event fades out; earlier ones are replaced, not faded.
+            let anim = if n == chars.len() { anim.as_str() } else { "" };
+            let rest = if hidden.is_empty() {
+                String::new()
+            } else {
+                format!("{{\\alpha&HFF&}}{}", escape_ass_text(&hidden))
+            };
+            (
+                from,
+                to,
+                format!("{{{}{}}}{}{}", tags, anim, escape_ass_text(&shown), rest),
+            )
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::timeline::{self, MediaInfo};
+
+    fn timeline(json: &str) -> Timeline {
+        let probe = |_: &Path| -> Result<MediaInfo, String> { Err("none".into()) };
+        timeline::resolve(timeline::parse(json).unwrap(), Path::new("."), &probe).unwrap()
+    }
+
+    fn graph(t: &Timeline) -> String {
+        let clips: Vec<_> = t.clips.iter().map(|_| None).collect();
+        let audio: Vec<_> = t.audio.iter().map(|_| None).collect();
+        build_render_filter(
+            t,
+            &clips,
+            &audio,
+            Some(Path::new("/tmp/t.ass")),
+            Quality::Final,
+        )
+    }
+
+    #[test]
+    fn clips_join_with_xfade_at_the_overlap_and_concat_otherwise() {
+        let g = graph(&timeline(
+            r##"{"clips":[{"color":"#000000","length":2},{"color":"#111111","length":2,"transition":{"type":"wipeleft","length":0.5}},{"color":"#222222","length":1}]}"##,
+        ));
+        assert!(
+            g.contains("[v0][v1]xfade=transition=wipeleft:duration=0.500:offset=1.500[vj1]"),
+            "{}",
+            g
+        );
+        assert!(g.contains("[a0][a1]acrossfade=d=0.500[aj1]"), "{}", g);
+        assert!(
+            g.contains("[vj1][aj1][v2][a2]concat=n=2:v=1:a=1[vj2][aj2]"),
+            "{}",
+            g
+        );
+    }
+
+    #[test]
+    fn ducked_music_is_compressed_by_everything_else() {
+        let g = graph(&timeline(
+            r##"{"clips":[{"color":"#000000","length":3}],"audio":[{"sfx":"whoosh","at":1},{"sfx":"riser","duck":true}]}"##,
+        ));
+        assert!(
+            g.contains("[a0][l0]amix=inputs=2:duration=first:normalize=0[fg]"),
+            "{}",
+            g
+        );
+        assert!(g.contains("[l1][key]sidechaincompress"), "{}", g);
+        assert!(g.contains("anullsrc=r=48000:cl=stereo:d=1.000"), "{}", g);
+        assert!(g.contains("[l0lead][l0body]concat=n=2:v=0:a=1"), "{}", g);
+        assert!(g.ends_with("alimiter=limit=0.95:level=0[aout]"), "{}", g);
+    }
+
+    #[test]
+    fn zoom_scales_per_frame_and_crops_from_the_zoom_not_iw() {
+        let t = timeline(
+            r##"{"clips":[{"color":"#000000","length":3,"zoom":[{"at":1,"scale":2,"center":[0.25,0.5],"over":0.5,"ease":"linear"}]}]}"##,
+        );
+        let f = zoom_filter(&t.clips[0].zoom, 1920, 1080);
+        assert!(
+            f.contains("scale=w='trunc(1920*(1+1.0000*clip((t-1.000)/0.500,0,1))/2)*2'"),
+            "{}",
+            f
+        );
+        assert!(f.contains(":eval=frame,crop=1920:1080:"), "{}", f);
+        assert!(f.contains("(0.5+-0.2500*clip("), "{}", f);
+        assert!(!f.contains("iw"), "{}", f);
+    }
+
+    #[test]
+    fn ass_escapes_braces_and_backslashes() {
+        assert_eq!(escape_ass_text("a{b}c"), "a\\{b\\}c");
+        assert_eq!(escape_ass_text("x\\Ny"), "x\\\u{2060}Ny");
+        assert_eq!(escape_ass_text("one\ntwo"), "one\\Ntwo");
+    }
+
+    #[test]
+    fn ass_time_is_centiseconds() {
+        assert_eq!(ass_time(Duration::from_millis(3_723_456)), "1:02:03.45");
+    }
+
+    #[test]
+    fn typewriter_reveals_one_character_per_event_keeping_the_rest_invisible() {
+        let t = timeline(
+            r##"{"clips":[{"color":"#000000","length":3}],"text":[{"text":"Hey","animate":"typewriter","length":1}]}"##,
+        );
+        let doc = build_ass(&t);
+        let events: Vec<&str> = doc.lines().filter(|l| l.starts_with("Dialogue")).collect();
+        assert_eq!(events.len(), 3, "{}", doc);
+        assert!(events[0].ends_with("H{\\alpha&HFF&}ey"), "{}", events[0]);
+        assert!(events[2].ends_with("Hey"), "{}", events[2]);
+    }
+
+    #[test]
+    fn text_color_is_written_in_ass_byte_order() {
+        let t = timeline(
+            r##"{"clips":[{"color":"#000000","length":3}],"text":[{"text":"Hi","color":"#112233@0.5","animate":"none"}]}"##,
+        );
+        let doc = build_ass(&t);
+        assert!(doc.contains("\\1c&H332211&\\1a&H80&"), "{}", doc);
+    }
+}

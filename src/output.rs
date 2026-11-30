@@ -139,6 +139,12 @@ pub fn resolve_label_output_path(source: &Path, output: Option<&Path>) -> anyhow
     resolve_derived_output_path(source, output, "labeled")
 }
 
+/// Resolve the output path for a render: `<timeline-stem>.mp4` beside the
+/// timeline, or `<timeline-stem>_preview.mp4` for a preview.
+pub fn resolve_render_output_path(timeline: &Path, output: Option<&Path>, preview: bool) -> anyhow::Result<PathBuf> {
+    resolve_derived_output_path(timeline, output, if preview { "preview" } else { "" })
+}
+
 /// Resolve the output path for a command that derives a new video from a
 /// source video, naming it `<source-stem>_<suffix>.mp4` by default.
 ///
@@ -163,7 +169,7 @@ fn resolve_derived_output_path(
     let resolved = match output {
         None => {
             let dir = source.parent().unwrap_or(Path::new("."));
-            dir.join(format!("{}_{}.mp4", source_stem, suffix))
+            dir.join(derived_file_name(&source_stem, suffix))
         }
         Some(path) => {
             // A trailing separator marks a directory, whichever the platform
@@ -172,7 +178,7 @@ fn resolve_derived_output_path(
                 || path.to_string_lossy().ends_with(std::path::is_separator);
             if is_dir {
                 let dir = resolve_output_directory(path)?;
-                dir.join(format!("{}_{}.mp4", source_stem, suffix))
+                dir.join(derived_file_name(&source_stem, suffix))
             } else {
                 let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
                 if let Some(parent) = parent
@@ -204,6 +210,15 @@ fn resolve_derived_output_path(
     }
 
     Ok(avoid_collision(&resolved))
+}
+
+/// `<stem>_<suffix>.mp4`, or `<stem>.mp4` with no suffix.
+fn derived_file_name(stem: &str, suffix: &str) -> String {
+    if suffix.is_empty() {
+        format!("{}.mp4", stem)
+    } else {
+        format!("{}_{}.mp4", stem, suffix)
+    }
 }
 
 /// Delete a partially written output so a failed run leaves no corrupt file.

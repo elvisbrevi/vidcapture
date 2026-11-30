@@ -88,22 +88,7 @@ fn warn_about_unreachable_labels(labels: &[Label], written: Duration) {
 /// `cut` perfectly well and fails only here.
 fn diagnose_drawtext_failure(stderr: &str, platform: Platform) -> Option<String> {
     if stderr.contains("No such filter: 'drawtext'") {
-        let install = match platform {
-            Platform::MacOs => String::from(
-                "Install Homebrew's full build with libfreetype and put it first on PATH:\n\
-                      brew install ffmpeg-full\n\
-                      export PATH=\"$(brew --prefix ffmpeg-full)/bin:$PATH\"",
-            ),
-            Platform::Linux | Platform::Windows => format!(
-                "Install an ffmpeg built with libfreetype and put it first on PATH, e.g.:\n\
-                      {}",
-                platform.ffmpeg_install_command()
-            ),
-        };
-        return Some(format!(
-            "This ffmpeg was built without the drawtext filter, which labels need.\n{}",
-            install
-        ));
+        return Some(platform.missing_filter_message("drawtext", "libfreetype", "labels"));
     }
     if stderr.contains("Cannot find a valid font")
         || stderr.contains("No font filename provided")

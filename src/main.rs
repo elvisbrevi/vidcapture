@@ -1,11 +1,15 @@
 mod capture;
 mod cli;
+mod compose;
 mod cut;
 mod ffmpeg;
 mod label;
 mod output;
 mod platform;
+mod render;
 mod terminal;
+mod timeline;
+mod zoom;
 
 use std::time::Duration;
 
@@ -26,6 +30,8 @@ fn main() {
         Command::Start(start_args) => run_capture(start_args),
         Command::Cut(cut_args) => cut::run(cut_args),
         Command::Label(label_args) => label::run(label_args),
+        Command::Render(render_args) => render::run(render_args),
+        Command::Zoom(zoom_args) => render::run_zoom(zoom_args),
         Command::Help => {
             terminal::print_help();
             Ok(())

@@ -5,21 +5,19 @@ sound-effect layers, ducking, styled or animated text, bars, zoom keyframes,
 transitions). Each note below was checked by rendering with ffmpeg 6.1 and
 reading frames or levels back, not by reading the filter docs.
 
-## Planned shape (from the trailer research, 2026-11-30)
+## Shape (ADR 0005)
 
-- The agent writes one declarative timeline JSON; vidcapture compiles it to a
-  single ffmpeg command. Layers (clips, text, bars, audio) are independent
-  tracks with their own window; every time value is a timespec, resolved with
-  `parse_timespec` / `resolve_start_and_length` like cut ranges and label windows.
-- Validation is a dry run (`--check`) that reports errors as JSON with a code,
-  the failing field, and a suggested fix, so an agent can repair its own spec.
-  Validation belongs in `cli.rs`-style parsing, compilation to a filtergraph in
-  `ffmpeg.rs`, orchestration in its own module, matching the ownership map.
-- Prefer named presets (`hero`, `lower-third`, `scale-in`, `typewriter`) over
-  exposing ASS tags or ffmpeg expressions to the agent: fewer fields means
-  fewer invalid specs.
-- Changing how text is drawn (ASS instead of `drawtext`) revisits ADR 0003:
-  write a new ADR rather than editing the old one.
+- The agent writes one declarative timeline JSON; `compose.rs` compiles it to
+  a single ffmpeg command. Clips play in order; text, bars, effects, and
+  audio layers are placed on the rendered video's clock. Every time value is
+  a timespec or a number of seconds.
+- Validation collects every problem as an `Issue` (code, JSON path, hint);
+  `--check` prints them as JSON. When a clip is broken the video's length is
+  unknown, so the end-of-video checks are skipped rather than reported for
+  every window.
+- Agents get named presets (`hero`, `lower-third`, `pop`, `typewriter`)
+  instead of ASS tags or ffmpeg expressions: fewer fields, fewer invalid specs.
+- Timeline text is ASS (libass); `label` keeps `drawtext` (ADR 0003).
 
 ## Zoom and pan
 
@@ -33,6 +31,9 @@ reading frames or levels back, not by reading the filter docs.
 - `zoompan=z='<expr of in_time>':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s=WxH:fps=F`
   gives the same frames as the scale+crop route. Use `in_time`, not `t`, and
   `d=1` so each input frame yields one output frame.
+- `cropdetect` cannot find small activity: it keeps a row or column only when
+  its average passes the limit, so a cursor in a white frame is never found.
+  Auto-zoom reads raw 160x90 difference frames and finds the box itself.
 - Easing lives in the expression: smootherstep of `p=clip((t-a)/(b-a),0,1)` is
   `p*p*p*(p*(6*p-15)+10)`.
 - Verify a zoom by rendering the same frame through a static
@@ -41,8 +42,10 @@ reading frames or levels back, not by reading the filter docs.
 
 ## Audio layers
 
-- Place a sound at a time with `adelay=<ms>|<ms>` (one value per channel), then
-  `apad` if it must last as long as the mix.
+- Place a sound at a time by concatenating `anullsrc=...:d=<start>` before it.
+  `adelay` right after a generated source (`aevalsrc`, `sine`) let the start
+  of the sound through undelayed in ffmpeg 6.1, though it delayed a file
+  input correctly. Check placement with `silencedetect=n=-50dB:d=0.05`.
 - Mix layers with `amix=inputs=N:duration=first:normalize=0`. The default
   `normalize=1` divides every input's volume by the input count, so adding a
   sound effect makes the music quieter everywhere.
@@ -71,6 +74,8 @@ reading frames or levels back, not by reading the filter docs.
 
 ## Bars and transitions
 
-- Timed colour bars: `drawbox=...:t=fill:enable='between(t,a,b)'`.
+- `drawbox` evaluates `x`, `y`, `w`, `h` once, like `crop`: a box cannot move.
+  Bars are a `color` source overlaid with `overlay`, whose `x`/`y` are
+  per-frame, gated by `enable='between(t,a,b)'`.
 - `xfade` joins two clips; its `offset` is in the output timeline, so compute
   it from the accumulated clip lengths minus the overlaps.

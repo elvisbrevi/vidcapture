@@ -1,0 +1,1 @@
+../../../.agents/skills/vidcapture-trailer/SKILL.md

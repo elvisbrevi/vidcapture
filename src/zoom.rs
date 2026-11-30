@@ -1,0 +1,292 @@
+//! Auto-zoom: zoom keyframes worked out from where the screen changes.
+//!
+//! A screen recording's activity (the cursor, typing, a menu opening) shows up
+//! as pixels that differ from the previous frame. ffmpeg renders those
+//! differences as small grayscale frames; each frame's changed area becomes a
+//! sample, nearby samples become a region, and each region becomes a zoom in
+//! toward it and back out. Reading the footage instead of logging the cursor
+//! works on every platform, on any video, with no extra permission.
+
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
+
+use crate::ffmpeg::format_seconds;
+use crate::timeline::{Ease, ZoomKey};
+
+/// Size of the difference frames analysed: small enough to read fast,
+/// fine enough to place a zoom.
+pub const GRID_W: usize = 160;
+pub const GRID_H: usize = 90;
+/// Difference frames per second.
+pub const SAMPLE_FPS: u32 = 10;
+
+/// A pixel counts as changed above this difference (0–255).
+const CHANGE_THRESHOLD: u8 = 24;
+/// Fewer changed pixels than this is compression noise, not activity.
+const MIN_CHANGED: usize = 3;
+/// A change covering more of the frame than this (scrolling, a page switch)
+/// is not something to zoom into.
+const MAX_FOCUS_AREA: f64 = 0.25;
+/// Samples closer than this belong to one region.
+const SAMPLE_GAP: f64 = 0.6;
+/// Regions closer than this are merged, so the camera does not bounce.
+const REGION_GAP: f64 = 1.0;
+const LEAD_IN: f64 = 0.4;
+const MOVE: f64 = 0.5;
+const MIN_HOLD: f64 = 0.8;
+const HOLD_AFTER: f64 = 0.5;
+
+/// Build the ffmpeg command that writes `length` of `source` from `start` as
+/// raw grayscale difference frames to `raw_output`.
+pub fn build_activity_command(
+    source: &Path,
+    start: Duration,
+    length: Duration,
+    raw_output: &Path,
+) -> Command {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-y",
+        "-hide_banner",
+        "-ss",
+        &format_seconds(start),
+        "-t",
+        &format_seconds(length),
+    ]);
+    cmd.arg("-i").arg(source);
+    cmd.arg("-vf").arg(format!(
+        "fps={},scale={}:{},format=gray,tblend=all_mode=difference",
+        SAMPLE_FPS, GRID_W, GRID_H
+    ));
+    cmd.args(["-an", "-f", "rawvideo", "-pix_fmt", "gray"])
+        .arg(raw_output);
+    cmd
+}
+
+/// The changed area of one difference frame, as fractions of the frame:
+/// `(x0, y0, x1, y1)`.
+type Area = (f64, f64, f64, f64);
+
+/// Read the raw difference frames into one sample per frame: its time and
+/// changed area, if any.
+pub fn read_activity(raw: &[u8]) -> Vec<(f64, Option<Area>)> {
+    raw.as_chunks::<{ GRID_W * GRID_H }>()
+        .0
+        .iter()
+        .enumerate()
+        .map(|(i, frame)| {
+            // tblend's first output compares frames 0 and 1.
+            let t = (i + 1) as f64 / SAMPLE_FPS as f64;
+            let (mut x0, mut y0, mut x1, mut y1, mut n) = (GRID_W, GRID_H, 0, 0, 0);
+            for (p, &v) in frame.iter().enumerate() {
+                if v > CHANGE_THRESHOLD {
+                    let (x, y) = (p % GRID_W, p / GRID_W);
+                    (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
+                    n += 1;
+                }
+            }
+            let area = (n >= MIN_CHANGED).then(|| {
+                (
+                    x0 as f64 / GRID_W as f64,
+                    y0 as f64 / GRID_H as f64,
+                    x1 as f64 / GRID_W as f64,
+                    y1 as f64 / GRID_H as f64,
+                )
+            });
+            (t, area)
+        })
+        .collect()
+}
+
+struct Region {
+    start: f64,
+    end: f64,
+    area: Area,
+}
+
+/// Turn samples into zoom keyframes for a clip `clip_length` seconds long.
+pub fn plan(samples: &[(f64, Option<Area>)], clip_length: f64) -> Vec<ZoomKey> {
+    let mut regions: Vec<Region> = Vec::new();
+    for &(t, area) in samples {
+        let Some(a) = area else { continue };
+        if (a.2 - a.0) * (a.3 - a.1) > MAX_FOCUS_AREA {
+            continue;
+        }
+        match regions.last_mut() {
+            Some(r) if t - r.end <= SAMPLE_GAP => {
+                r.end = t;
+                r.area = (
+                    r.area.0.min(a.0),
+                    r.area.1.min(a.1),
+                    r.area.2.max(a.2),
+                    r.area.3.max(a.3),
+                );
+            }
+            _ => regions.push(Region {
+                start: t,
+                end: t,
+                area: a,
+            }),
+        }
+    }
+    let mut merged: Vec<Region> = Vec::new();
+    for r in regions {
+        match merged.last_mut() {
+            Some(m) if r.start - m.end < REGION_GAP => {
+                m.end = r.end;
+                m.area = (
+                    m.area.0.min(r.area.0),
+                    m.area.1.min(r.area.1),
+                    m.area.2.max(r.area.2),
+                    m.area.3.max(r.area.3),
+                );
+            }
+            _ => merged.push(r),
+        }
+    }
+
+    let mut keys: Vec<ZoomKey> = Vec::new();
+    for r in merged {
+        let (w, h) = (r.area.2 - r.area.0, r.area.3 - r.area.1);
+        let scale = (0.6 / w.max(h).max(0.01)).clamp(1.4, 2.2);
+        // Keep the whole zoomed view inside the frame.
+        let half = 0.5 / scale;
+        let center = (
+            ((r.area.0 + r.area.2) / 2.0).clamp(half, 1.0 - half),
+            ((r.area.1 + r.area.3) / 2.0).clamp(half, 1.0 - half),
+        );
+        let mut at = (r.start - LEAD_IN).max(0.0);
+        // If the previous zoom has not finished going back out, move straight
+        // to this region instead.
+        if let Some(prev) = keys.last()
+            && prev.scale == 1.0
+            && at < secs(prev.at)
+        {
+            keys.pop();
+        }
+        if let Some(prev) = keys.last() {
+            at = at.max(secs(prev.at + prev.over));
+        }
+        if at + MOVE >= clip_length {
+            break;
+        }
+        keys.push(key(at, scale, Some(center)));
+        let out = (r.end + HOLD_AFTER).max(at + MOVE + MIN_HOLD);
+        if out + MOVE < clip_length {
+            keys.push(key(out, 1.0, None));
+        }
+    }
+    keys
+}
+
+fn key(at: f64, scale: f64, center: Option<(f64, f64)>) -> ZoomKey {
+    let round = |v: f64| (v * 100.0).round() / 100.0;
+    ZoomKey {
+        at: Duration::from_millis((at * 1000.0).round() as u64),
+        over: Duration::from_secs_f64(MOVE),
+        scale: round(scale),
+        center: center.map(|(x, y)| (round(x), round(y))),
+        ease: Ease::Smooth,
+    }
+}
+
+fn secs(d: Duration) -> f64 {
+    d.as_secs_f64()
+}
+
+/// Keyframes as the timeline writes them, ready to paste into a clip's `zoom`.
+pub fn keys_to_json(keys: &[ZoomKey]) -> serde_json::Value {
+    keys.iter()
+        .map(|k| {
+            let mut v = serde_json::json!({
+                "at": format!("{}s", format_seconds(k.at)),
+                "scale": k.scale,
+                "over": format!("{}s", format_seconds(k.over)),
+            });
+            if let Some((x, y)) = k.center {
+                v["center"] = serde_json::json!([x, y]);
+            }
+            v
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame_with_box(x0: usize, y0: usize, x1: usize, y1: usize) -> Vec<u8> {
+        let mut f = vec![0u8; GRID_W * GRID_H];
+        for y in y0..y1 {
+            for x in x0..x1 {
+                f[y * GRID_W + x] = 200;
+            }
+        }
+        f
+    }
+
+    #[test]
+    fn read_activity_finds_the_changed_box_and_ignores_noise() {
+        let mut raw = frame_with_box(40, 45, 48, 54);
+        raw.extend(vec![0u8; GRID_W * GRID_H]);
+        let mut noisy = vec![0u8; GRID_W * GRID_H];
+        noisy[5] = 255;
+        raw.extend(noisy);
+        let s = read_activity(&raw);
+        assert_eq!(s.len(), 3);
+        assert_eq!(s[0], (0.1, Some((0.25, 0.5, 0.3, 0.6))));
+        assert_eq!(s[1].1, None);
+        assert_eq!(s[2].1, None);
+    }
+
+    #[test]
+    fn one_burst_of_activity_zooms_in_before_it_and_out_after() {
+        let small = Some((0.70, 0.70, 0.75, 0.75));
+        let samples: Vec<_> = (0..60)
+            .map(|i| {
+                let t = i as f64 / 10.0;
+                (t, (2.0..=3.0).contains(&t).then_some(small).flatten())
+            })
+            .collect();
+        let keys = plan(&samples, 6.0);
+        assert_eq!(keys.len(), 2, "{:?}", keys);
+        assert_eq!(keys[0].at, Duration::from_millis(1600));
+        assert_eq!(keys[0].scale, 2.2);
+        assert_eq!(keys[1].scale, 1.0);
+        assert_eq!(keys[1].at, Duration::from_millis(3500));
+        // Centered on the activity, pulled in so the view stays in frame.
+        let (cx, cy) = keys[0].center.unwrap();
+        assert!(
+            (0.7..=0.78).contains(&cx) && (0.7..=0.78).contains(&cy),
+            "{:?}",
+            keys[0]
+        );
+    }
+
+    #[test]
+    fn full_frame_changes_do_not_zoom() {
+        let samples = vec![
+            (1.0, Some((0.0, 0.0, 1.0, 1.0))),
+            (1.1, Some((0.0, 0.0, 1.0, 1.0))),
+        ];
+        assert!(plan(&samples, 5.0).is_empty());
+    }
+
+    #[test]
+    fn keyframes_never_overlap_and_stay_inside_the_clip() {
+        let samples: Vec<_> = [1.0, 2.7, 4.4, 9.8]
+            .iter()
+            .map(|&t| (t, Some((0.1, 0.1, 0.15, 0.15))))
+            .collect();
+        let keys = plan(&samples, 10.0);
+        for pair in keys.windows(2) {
+            assert!(pair[1].at >= pair[0].at + pair[0].over, "{:?}", keys);
+        }
+        assert!(
+            keys.iter().all(|k| k.at.as_secs_f64() + MOVE < 10.0),
+            "{:?}",
+            keys
+        );
+    }
+}

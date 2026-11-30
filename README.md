@@ -19,6 +19,9 @@ Cut saved to vidcapture_2026-08-27_21-40-03_cut.mp4
 
 $ vidcapture label talk.mp4 -l "text=Setting up,from=1m32s,to=2m"
 Labeled video saved to talk_labeled.mp4
+
+$ vidcapture render trailer.json
+Rendered 24.0s to trailer.mp4
 ```
 
 No GUI, no project files, no export dialog — one binary that shells out to
@@ -45,6 +48,17 @@ No GUI, no project files, no export dialog — one binary that shells out to
   out white on a translucent band, readable over whatever is behind it — and
   takes a position (top or bottom), color, size, and band color when the
   default doesn't fit. The source is never modified.
+- **`render`** — turns a JSON timeline into a launch-trailer style video in
+  one ffmpeg pass: clips with transitions, styled and animated text
+  (pop, typewriter, glitch, slide…), color bars, music placed anywhere with
+  fades and automatic ducking, built-in sound effects (whoosh, hit, boom,
+  riser, click), eased zoom keyframes, and timed effects (glitch, flash,
+  shake, vignette, grain). Written to be authored by an AI agent: `--check`
+  reports every problem as JSON, `--preview` renders a fast draft with a
+  contact sheet, `--schema` prints every field. See [Trailers](#trailers).
+- **`zoom`** — Screen Studio–style auto-zoom: finds where a recording's
+  activity is (cursor, typing) and prints zoom keyframes that follow it. Or
+  write `"zoom": "auto"` on a clip.
 - **One timespec format everywhere** — `10s`, `1500ms`, `1h30m10s`, or
   `00:01:30.500`, accepted by every time-valued flag and label spec key.
 - **No lingering partial files** — a failed capture or cut cleans up after
@@ -120,6 +134,66 @@ vidcapture label talk.mp4 \
     -l "text=Live demo,from=2m,length=90s,color=#ffcc00,size=48,background=black@0.7"
 ```
 
+### Trailers
+
+`vidcapture render` reads a timeline: clips played in order, plus text,
+bars, audio layers, and effects placed on the rendered video's clock.
+
+```json
+{
+  "size": "1920x1080",
+  "clips": [
+    { "color": "#0b0b0f", "length": "2s" },
+    { "source": "demo.mp4", "from": "12s", "to": "20s", "volume": 0.3,
+      "zoom": [ { "at": "1s", "scale": 1.8, "center": [0.7, 0.3] },
+                { "at": "5s", "scale": 1 } ],
+      "transition": { "type": "fadeblack", "length": "400ms" } }
+  ],
+  "text": [
+    { "text": "INTRODUCING", "from": 0.2, "to": 1.9, "preset": "kicker", "animate": "typewriter" },
+    { "text": "Trailers", "from": 0.6, "to": 1.9, "preset": "hero", "animate": "pop" },
+    { "text": "Zoom in, zoom out", "from": 3, "length": 2.5, "preset": "lower-third", "animate": "slide-left" }
+  ],
+  "bars": [
+    { "position": "top", "height": 90, "color": "#000000", "from": 2 },
+    { "position": "bottom", "height": 90, "color": "#000000", "from": 2 }
+  ],
+  "audio": [
+    { "source": "music.mp3", "fade_in": "1s", "fade_out": "1s", "duck": true },
+    { "sfx": "riser", "at": 0.2, "length": 1.4 },
+    { "sfx": "hit", "at": 0.6 },
+    { "sfx": "whoosh", "at": 1.7 }
+  ],
+  "effects": [ { "type": "glitch", "from": 1.8, "length": 0.25 } ]
+}
+```
+
+```
+vidcapture render trailer.json --check     # JSON report, renders nothing
+vidcapture render trailer.json --preview   # trailer_preview.mp4 + .png contact sheet
+vidcapture render trailer.json             # trailer.mp4
+vidcapture render --schema                 # every field, as JSON Schema
+vidcapture zoom demo.mp4 --from 12s --to 20s   # auto-zoom keyframes to paste
+```
+
+- **Clips**: a video (`source`, `from`, `to`/`length`), an image, or a
+  `color` card. `fit` is `contain` (letterbox) or `cover`. A clip's
+  `transition` (fade, fadeblack, wipeleft, slideup, circleopen, pixelize,
+  zoomin, …) overlaps it with the clip before.
+- **Text presets**: `hero`, `title`, `subtitle`, `lower-third`, `caption`,
+  `kicker`. **Animations**: `fade`, `pop`, `slide-up`, `slide-left`,
+  `typewriter`, `glitch`, `focus`, `zoom-out`, `none`. Override `position`,
+  `color`, `accent`, `size`, and the timeline's `font`.
+- **Audio**: files or built-in `sfx` at any `at`, with `volume`, `fade_in`,
+  `fade_out`, `loop`. `duck: true` lowers a layer (music) whenever any other
+  sound plays.
+- **Zoom**: keyframes measured from the clip's start, each easing (`smooth`,
+  `linear`, `snap`) to a `scale` and `center`; or `"zoom": "auto"`.
+
+Text needs ffmpeg with libass (Homebrew's `ffmpeg-full` on macOS, as for
+`label`). The renderer's design is in
+[ADR 0005](docs/adr/0005-render-trailers-from-a-timeline.md).
+
 ### Label specs
 
 Each `-l` takes one label as comma-separated `key=value` pairs:
@@ -153,14 +227,16 @@ are in `vidcapture help`.
 
 ## Agent skill
 
-This repo ships a portable `vidcapture` development skill at
-`.agents/skills/vidcapture/SKILL.md`. [Codex](https://openai.com/codex/)
+This repo ships two portable skills: `vidcapture-trailer`
+(`.agents/skills/vidcapture-trailer/SKILL.md`), which teaches an agent to turn
+"make a launch trailer from these clips" into a timeline and render it, and
+the `vidcapture` development skill (`.agents/skills/vidcapture/SKILL.md`). [Codex](https://openai.com/codex/)
 and [OpenCode](https://opencode.ai/) discover it from `.agents/skills/`;
 [Claude Code](https://claude.com/claude-code) uses the compatibility path
-`.claude/skills/vidcapture/`, which points to the same source.
+`.claude/skills/`, which points to the same sources.
 
-A release build (`cargo install`, `cargo build --release`) installs the skill
-to `~/.agents/skills/vidcapture/` and `~/.claude/skills/vidcapture/`. Debug
+A release build (`cargo install`, `cargo build --release`) installs both
+skills to `~/.agents/skills/` and `~/.claude/skills/`. Debug
 builds do not install it. Set `VIDCAPTURE_SKIP_SKILL_INSTALL=1` to skip the
 installation. See `build.rs`.
 

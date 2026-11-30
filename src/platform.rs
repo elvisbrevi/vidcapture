@@ -44,6 +44,29 @@ impl Platform {
         )
     }
 
+    /// The error shown when ffmpeg lacks a filter a command needs, e.g.
+    /// `drawtext` (libfreetype) for labels or `ass` (libass) for render text.
+    pub fn missing_filter_message(self, filter: &str, library: &str, purpose: &str) -> String {
+        let install = match self {
+            Platform::MacOs => format!(
+                "Install Homebrew's full build with {} and put it first on PATH:\n\
+                      brew install ffmpeg-full\n\
+                      export PATH=\"$(brew --prefix ffmpeg-full)/bin:$PATH\"",
+                library
+            ),
+            Platform::Linux | Platform::Windows => format!(
+                "Install an ffmpeg built with {} and put it first on PATH, e.g.:\n\
+                      {}",
+                library,
+                self.ffmpeg_install_command()
+            ),
+        };
+        format!(
+            "This ffmpeg was built without the {} filter, which {} need.\n{}",
+            filter, purpose, install
+        )
+    }
+
     /// A font file that ships with the operating system, to show as a
     /// `--font` example.
     pub fn example_font(self) -> &'static str {

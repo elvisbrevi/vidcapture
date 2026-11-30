@@ -20,6 +20,7 @@ description: Use when implementing a vidcapture change or fixing review findings
 - `platform.rs` owns which OS the binary runs on and the user-facing advice that depends on it (`ffmpeg_not_found_message`, `example_font`). Reuse it rather than writing `brew`, `apt`, or a font path into a message.
 - `cli.rs` owns argument parsing and validation, including `parse_label_spec`. Orchestration receives validated values.
 - `output.rs` owns output path resolution and cleanup of partial outputs.
+- Trailers (ADR 0005): `timeline.rs` owns the timeline JSON, its validation into `Issue`s (code, JSON path, hint), and `timeline.schema.json`, which `render --schema` prints; add a field to the spec struct, the schema, and the README together. `compose.rs` compiles a validated `Timeline` into the render command and the ASS document, as pure functions. `zoom.rs` owns auto-zoom: the activity command, reading its frames, and turning them into keyframes. `render.rs` orchestrates `render` and `zoom`. The usage skill for agents that make trailers is `.agents/skills/vidcapture-trailer/SKILL.md`; keep its recipes in step with the presets and fields.
 - Reuse shared helpers: `parse_timespec` handles every time-valued flag and label key; `resolve_start_and_length` handles both cut ranges and label windows; `resolve_derived_output_path` names cut and labeled outputs. Search for these before adding parallel logic.
 
 ## Test seams

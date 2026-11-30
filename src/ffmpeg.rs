@@ -6,6 +6,7 @@ use std::time::Duration;
 use crate::cli::{Label, LabelPosition};
 use crate::output;
 use crate::platform::Platform;
+use crate::timeline::MediaInfo;
 
 /// Configuration for an ffmpeg capture session.
 #[derive(Debug, Clone)]
@@ -72,7 +73,7 @@ impl CaptureConfig {
 
 /// Format a `Duration` as seconds with three decimals (`10.500`), the
 /// fractional-seconds form ffmpeg's `-t` and `-segment_time` expect.
-fn format_seconds(duration: Duration) -> String {
+pub(crate) fn format_seconds(duration: Duration) -> String {
     format!("{:.3}", duration.as_secs_f64())
 }
 
@@ -427,7 +428,7 @@ fn build_drawtext_filter(label: &Label, font: Option<&Path>) -> String {
 /// There is no arm for `%` because [`build_drawtext_filter`] sets
 /// `expansion=none`. Letting `drawtext` expand its own text would add a third
 /// pass, and with it a backslash to every count here.
-fn escape_filter_value(value: &str) -> String {
+pub(crate) fn escape_filter_value(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     for ch in value.chars() {
         match ch {
@@ -468,6 +469,51 @@ pub fn parse_written_length(stderr: &str) -> Option<Duration> {
         };
         crate::cli::parse_timespec(&timespec).ok()
     })
+}
+
+/// Build the ffprobe command that reports a media file's length, streams, and
+/// frame size as JSON.
+pub fn build_probe_command(path: &Path) -> Command {
+    let mut cmd = Command::new("ffprobe");
+    cmd.args(["-v", "error", "-show_entries", "format=duration:stream=codec_type,width,height", "-of", "json"]);
+    cmd.arg(path);
+    cmd
+}
+
+/// Read [`build_probe_command`]'s JSON.
+pub fn parse_probe_output(json: &str) -> Result<MediaInfo, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("Unreadable ffprobe output: {}", e))?;
+    let duration = value["format"]["duration"]
+        .as_str()
+        .and_then(|d| d.parse::<f64>().ok())
+        .map(|secs| Duration::from_millis((secs * 1000.0).round() as u64));
+    let streams = value["streams"].as_array().cloned().unwrap_or_default();
+    let has_audio = streams.iter().any(|s| s["codec_type"] == "audio");
+    let size = streams
+        .iter()
+        .find(|s| s["codec_type"] == "video")
+        .and_then(|s| Some((s["width"].as_u64()? as u32, s["height"].as_u64()? as u32)));
+    Ok(MediaInfo { duration, has_audio, size })
+}
+
+/// Ask ffprobe (installed with ffmpeg) what a media file holds.
+pub fn probe_media(path: &Path) -> Result<MediaInfo, String> {
+    let output = build_probe_command(path).stdin(Stdio::null()).output().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!("ffprobe not found; it ships with ffmpeg. {}", Platform::current().ffmpeg_not_found_message())
+        } else {
+            e.to_string()
+        }
+    })?;
+    if !output.status.success() {
+        return Err(format!(
+            "ffprobe could not read {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    parse_probe_output(&String::from_utf8_lossy(&output.stdout))
 }
 
 /// Run a one-shot ffmpeg command to completion, returning its exit status and
@@ -908,6 +954,20 @@ pub fn find_dshow_microphone(devices: &[String]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_probe_output_reads_length_audio_and_size() {
+        let json = r#"{"streams":[{"codec_type":"video","width":1280,"height":720},{"codec_type":"audio"}],
+                       "format":{"duration":"12.345000"}}"#;
+        let info = parse_probe_output(json).unwrap();
+        assert_eq!(info.duration, Some(Duration::from_millis(12345)));
+        assert!(info.has_audio);
+        assert_eq!(info.size, Some((1280, 720)));
+
+        let silent = parse_probe_output(r#"{"streams":[{"codec_type":"video","width":2,"height":2}],"format":{}}"#).unwrap();
+        assert!(!silent.has_audio);
+        assert_eq!(silent.duration, None);
+    }
 
     #[test]
     fn parse_written_length_reads_hms_token() {
