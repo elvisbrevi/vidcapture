@@ -99,11 +99,12 @@ fn run_capture(args: StartArgs) -> anyhow::Result<PathBuf> {
     // Create and start capture session
     let process = RealFfmpegProcess::new(ffmpeg_config);
     let mut session = CaptureSession::new(Box::new(process), args.duration);
-    session.start()?;
-
     // Keep raw mode active for the whole session. The listener's Drop
     // implementation restores the terminal even when capture returns an error.
+    // Created before ffmpeg starts, so a stop signal can never orphan it.
     let key_listener = terminal::StopKeyListener::new();
+    session.start()?;
+
 
     // Render the first status line. Subsequent ticks overwrite it in-place via
     // a carriage return; the line already includes the "press s to stop"

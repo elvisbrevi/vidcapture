@@ -141,8 +141,15 @@ fn read_until_stop_key(reader: impl BufRead) -> bool {
 /// cleanly instead of killing vidcapture and leaving ffmpeg recording.
 #[cfg(unix)]
 fn install_stop_signals() {
-    extern "C" fn request_stop(_signal: libc::c_int) {
-        STOP_REQUESTED.store(true, Ordering::SeqCst);
+    extern "C" fn request_stop(signal: libc::c_int) {
+        // A second signal means "stop waiting": die the default way, so a
+        // hung ffmpeg can still be interrupted.
+        if STOP_REQUESTED.swap(true, Ordering::SeqCst) {
+            unsafe {
+                libc::signal(signal, libc::SIG_DFL);
+                libc::raise(signal);
+            }
+        }
     }
     let handler = request_stop as extern "C" fn(libc::c_int) as libc::sighandler_t;
     unsafe {
@@ -162,15 +169,6 @@ impl Drop for StopKeyListener {
             let _ = disable_raw_mode();
         }
     }
-}
-
-/// Poll for an `s` key press for callers that need a one-shot check.
-///
-/// Capture orchestration should prefer [`StopKeyListener`] so raw mode is not
-/// repeatedly toggled during a recording.
-pub fn wait_for_stop_key(timeout: Duration) -> anyhow::Result<bool> {
-    let listener = StopKeyListener::new();
-    listener.wait_for_stop_key(timeout)
 }
 
 /// Let the Windows console interpret the ANSI escapes the status line and the
@@ -245,7 +243,7 @@ pub fn format_help_for(platform: Platform) -> String {
     help.push_str("    label    Draw timed text labels onto an existing video file\n");
     help.push_str("    help     Show this help message with setup instructions\n\n");
     help.push_str("GLOBAL FLAGS:\n");
-    help.push_str("        --json               Print the result as one JSON object on stdout:\n");
+    help.push_str("        --json               Print the result of start, cut, or label as one JSON object on stdout:\n");
     help.push_str("                             {\"ok\", \"command\", \"output\" or \"error\", \"warnings\"}.\n\n");
 
     help.push_str("FLAGS (start):\n");

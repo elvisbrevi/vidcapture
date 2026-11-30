@@ -54,7 +54,7 @@ A third command, `vidcapture label`, draws timed text labels onto an existing so
 38. As a user, I want the source video left byte-for-byte untouched by a label pass, so that I can re-label the same recording with different text.
 39. As a user on Linux or Windows, I want the same `start`, `cut`, and `label` commands, flags, and output as on macOS, so that a recording workflow carries across machines.
 40. As a user, I want stopping a capture with `s` to leave a playable MP4 on every platform, so that no recording is lost to a missing trailer.
-41. As an AI agent acting on a user's request, I want `--json` on every command to print one result object (`ok`, `command`, `output` or `error`, `warnings`), so that I can chain commands and report back without parsing human messages.
+41. As an AI agent acting on a user's request, I want `--json` on `start`, `cut`, and `label` to print one result object (`ok`, `command`, `output` or `error`, `warnings`), so that I can chain commands and report back without parsing human messages.
 42. As an AI agent, I want to stop an open-ended capture by writing `s` to its stdin or sending it SIGINT/SIGTERM, so that I can record "until the user says stop" without a keyboard and still get a playable MP4.
 43. As an AI agent, I want plain output outside a terminal (no colors, no live status line), so that logs I read are clean.
 44. As a user of an AI agent, I want `cargo install vidcapture` to install a usage skill for my agent, so that it knows which command fits what I ask for.
