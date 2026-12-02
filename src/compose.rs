@@ -126,13 +126,18 @@ fn video_speed(speed: f64) -> String {
     }
 }
 
-/// `atempo` that keeps a clip's sound in step with [`video_speed`].
-fn audio_speed(speed: f64) -> String {
-    if speed == 1.0 {
-        String::new()
-    } else {
-        format!("atempo={},", speed)
+/// `atempo` that keeps a clip's sound in step with [`video_speed`], chained
+/// in steps of at most 2: ffmpeg before 4.3 caps one `atempo` there.
+fn audio_speed(mut speed: f64) -> String {
+    let mut chain = String::new();
+    while speed > 2.0 {
+        chain.push_str("atempo=2,");
+        speed /= 2.0;
     }
+    if speed != 1.0 {
+        chain.push_str(&format!("atempo={},", speed));
+    }
+    chain
 }
 
 /// The whole `-filter_complex` graph: clips joined into `[vout]`/`[aout]`.
@@ -532,7 +537,7 @@ fn style(preset: Preset) -> Style {
         shadow: 0.004,
         spacing: 0.0,
         margin_x: 0.06,
-        margin_y: 0.08,
+        margin_y: preset.margin_y(),
         accent: ACCENT,
     };
     match preset {
@@ -546,7 +551,6 @@ fn style(preset: Preset) -> Style {
             size: 0.05,
             bold: false,
             shadow: 0.003,
-            margin_y: 0.3,
             ..base
         },
         Preset::LowerThird => Style {
@@ -554,7 +558,6 @@ fn style(preset: Preset) -> Style {
             boxed: true,
             outline: 0.015,
             shadow: 0.0,
-            margin_y: 0.12,
             ..base
         },
         Preset::Caption => Style {
@@ -563,7 +566,6 @@ fn style(preset: Preset) -> Style {
             boxed: true,
             outline: 0.012,
             shadow: 0.0,
-            margin_y: 0.07,
             accent: DARK_BOX,
             ..base
         },
@@ -846,6 +848,8 @@ mod tests {
         assert_eq!(video_speed(3.0), "setpts=(PTS-STARTPTS)/3,");
         assert_eq!(audio_speed(1.0), "");
         assert_eq!(audio_speed(0.5), "atempo=0.5,");
+        assert_eq!(audio_speed(6.0), "atempo=2,atempo=2,atempo=1.5,");
+        assert_eq!(audio_speed(4.0), "atempo=2,atempo=2,");
     }
 
     #[test]
