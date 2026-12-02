@@ -29,6 +29,7 @@
           "length": { "$ref": "#/$defs/time", "description": "How long the clip plays. Required for color and image clips." },
           "fit": { "enum": ["contain", "cover"], "description": "contain letterboxes (default); cover fills the frame and crops." },
           "volume": { "type": "number", "minimum": 0, "maximum": 4, "description": "Volume of the clip's own audio. Default 1; 0 mutes it." },
+          "speed": { "type": "number", "minimum": 0.5, "maximum": 8, "description": "Playback rate of a video clip. Default 1; 3 skims through typing or waiting. from/to still pick the source; the clip plays for (to - from) / speed, and zoom times are on that sped-up clock." },
           "zoom": {
             "description": "\"auto\" zooms toward on-screen activity (cursor, typing). Or keyframes, measured from the clip's start, in order, not overlapping.",
             "oneOf": [

@@ -47,7 +47,8 @@ pub fn build_render_command(
         let length = format_seconds(clip.length);
         match &clip.input {
             ClipInput::Video { path, start, .. } => {
-                cmd.args(["-ss", &format_seconds(*start), "-t", &length])
+                let range = format_seconds(clip.length.mul_f64(clip.speed));
+                cmd.args(["-ss", &format_seconds(*start), "-t", &range])
                     .arg("-i")
                     .arg(path);
             }
@@ -116,6 +117,24 @@ pub fn build_render_command(
     cmd
 }
 
+/// `setpts` that plays a clip at `speed`; nothing at normal speed.
+fn video_speed(speed: f64) -> String {
+    if speed == 1.0 {
+        String::new()
+    } else {
+        format!("setpts=(PTS-STARTPTS)/{},", speed)
+    }
+}
+
+/// `atempo` that keeps a clip's sound in step with [`video_speed`].
+fn audio_speed(speed: f64) -> String {
+    if speed == 1.0 {
+        String::new()
+    } else {
+        format!("atempo={},", speed)
+    }
+}
+
 /// The whole `-filter_complex` graph: clips joined into `[vout]`/`[aout]`.
 ///
 /// `clip_inputs` and `audio_inputs` give the ffmpeg input index of each clip
@@ -153,7 +172,7 @@ pub fn build_render_filter(
                         format!("scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}")
                     }
                 };
-                format!("[{}:v]{},fps={}", k, fit, fps)
+                format!("[{}:v]{}{},fps={}", k, video_speed(clip.speed), fit, fps)
             }
             (_, None) => unreachable!("file clips always have an input"),
         };
@@ -171,7 +190,13 @@ pub fn build_render_filter(
                 },
                 Some(k),
             ) => {
-                format!("[{}:a]{},volume={},apad", k, AUDIO_FORMAT, clip.volume)
+                format!(
+                    "[{}:a]{}{},volume={},apad",
+                    k,
+                    audio_speed(clip.speed),
+                    AUDIO_FORMAT,
+                    clip.volume
+                )
             }
             _ => format!("anullsrc=r=48000:cl=stereo,{}", AUDIO_FORMAT),
         };
@@ -501,7 +526,7 @@ fn style(preset: Preset) -> Style {
     let base = Style {
         size: 0.085,
         bold: true,
-        align: 5,
+        align: preset.align(),
         boxed: false,
         outline: 0.0,
         shadow: 0.004,
@@ -520,14 +545,12 @@ fn style(preset: Preset) -> Style {
         Preset::Subtitle => Style {
             size: 0.05,
             bold: false,
-            align: 2,
             shadow: 0.003,
             margin_y: 0.3,
             ..base
         },
         Preset::LowerThird => Style {
             size: 0.045,
-            align: 1,
             boxed: true,
             outline: 0.015,
             shadow: 0.0,
@@ -537,7 +560,6 @@ fn style(preset: Preset) -> Style {
         Preset::Caption => Style {
             size: 0.04,
             bold: false,
-            align: 2,
             boxed: true,
             outline: 0.012,
             shadow: 0.0,
@@ -547,7 +569,6 @@ fn style(preset: Preset) -> Style {
         },
         Preset::Kicker => Style {
             size: 0.032,
-            align: 8,
             shadow: 0.002,
             spacing: 0.006,
             ..base
@@ -817,6 +838,14 @@ mod tests {
         assert!(f.contains(":eval=frame,crop=1920:1080:"), "{}", f);
         assert!(f.contains("(0.5+-0.2500*clip("), "{}", f);
         assert!(!f.contains("iw"), "{}", f);
+    }
+
+    #[test]
+    fn speed_retimes_picture_and_sound_together() {
+        assert_eq!(video_speed(1.0), "");
+        assert_eq!(video_speed(3.0), "setpts=(PTS-STARTPTS)/3,");
+        assert_eq!(audio_speed(1.0), "");
+        assert_eq!(audio_speed(0.5), "atempo=0.5,");
     }
 
     #[test]

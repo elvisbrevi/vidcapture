@@ -59,6 +59,9 @@ pub fn run(args: RenderArgs) -> anyhow::Result<Option<PathBuf>> {
         )
     })?;
 
+    for w in timeline::warnings(&timeline) {
+        terminal::print_warning(&format!("{}: {} {}", w.path, w.message, w.hint));
+    }
     resolve_auto_zoom(&mut timeline, args.verbose)?;
 
     let quality = if args.preview {
@@ -137,6 +140,7 @@ fn check_report(resolved: &Result<Timeline, Vec<Issue>>) -> serde_json::Value {
             "bars": t.bars.len(),
             "audio": t.audio.len(),
             "effects": t.effects.len(),
+            "warnings": timeline::warnings(t).iter().map(Issue::to_json).collect::<Vec<_>>(),
         }),
         Err(issues) => serde_json::json!({
             "ok": false,
@@ -155,7 +159,12 @@ fn resolve_auto_zoom(timeline: &mut Timeline, verbose: bool) -> anyhow::Result<(
             ClipInput::Video {
                 path, start, size, ..
             } => {
-                clip.zoom = follow_activity(path, *start, clip.length, verbose)?;
+                let range = clip.length.mul_f64(clip.speed);
+                clip.zoom = follow_activity(path, *start, range, verbose)?;
+                for key in &mut clip.zoom {
+                    key.at = key.at.div_f64(clip.speed);
+                    key.over = key.over.div_f64(clip.speed);
+                }
                 if let Some(size) = size {
                     let frame = (timeline.width, timeline.height);
                     zoom::fit_to_frame(&mut clip.zoom, *size, frame, clip.fit);

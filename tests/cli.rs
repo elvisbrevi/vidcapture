@@ -711,6 +711,36 @@ fn render_transition_after_a_cut() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A sped-up clip renders its source range in a fraction of the time, with
+/// its sound kept in step.
+#[test]
+fn render_speed_plays_a_range_faster() {
+    let dir = std::env::temp_dir().join("vidcapture_render_e2e_speed");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let status = Command::new("ffmpeg")
+        .args(["-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:d=4", "-f", "lavfi", "-i", "sine=d=4"])
+        .args(["-c:v", "libx264", "-c:a", "aac", "-shortest"])
+        .arg(dir.join("typing.mp4"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let timeline = dir.join("fast.json");
+    std::fs::write(
+        &timeline,
+        r##"{"size":"320x180","clips":[{"source":"typing.mp4","speed":2}]}"##,
+    )
+    .unwrap();
+
+    let result = vidcapture(&["render", timeline.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "render should succeed, stderr: {}", stderr);
+    let length = media_length_ms(&dir.join("fast.mp4"));
+    assert!((1950..=2100).contains(&length), "rendered length {}ms", length);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// --check prints a JSON report naming every problem's path, and fails.
 #[test]
 fn render_check_reports_problems_as_json() {

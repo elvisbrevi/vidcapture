@@ -72,6 +72,14 @@ reading frames or levels back, not by reading the filter docs.
 - Gradients inside text, real motion blur, and 3D are out of ffmpeg's reach:
   render them to an image or alpha clip and `overlay` it.
 
+## Speed
+
+- A clip's `speed` reads `length * speed` of source (`-t`), then
+  `setpts=(PTS-STARTPTS)/speed` before the fit and `atempo=speed` on its
+  audio. One `atempo` takes 0.5 to 100, hence the 0.5–8 range.
+- Auto-zoom analyses the source range, so its keyframe times are divided by
+  the speed to land on the clip's clock.
+
 ## Bars and transitions
 
 - `drawbox` evaluates `x`, `y`, `w`, `h` once, like `crop`: a box cannot move.
