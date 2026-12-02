@@ -172,7 +172,7 @@ bars, audio layers, and effects placed on the rendered video's clock.
 ```
 
 ```
-vidcapture render trailer.json --check     # JSON report, renders nothing
+vidcapture render trailer.json --check     # JSON report with errors and warnings, renders nothing
 vidcapture render trailer.json --preview   # trailer_preview.mp4 + .png contact sheet
 vidcapture render trailer.json             # trailer.mp4
 vidcapture render --schema                 # every field, as JSON Schema
@@ -180,7 +180,8 @@ vidcapture zoom demo.mp4 --from 12s --to 20s   # auto-zoom keyframes to paste
 ```
 
 - **Clips**: a video (`source`, `from`, `to`/`length`), an image, or a
-  `color` card. `fit` is `contain` (letterbox) or `cover`. A clip's
+  `color` card. `fit` is `contain` (letterbox) or `cover`. `speed` (0.5–8)
+  plays a video clip faster or slower, e.g. 3 to skim through typing. A clip's
   `transition` (fade, fadeblack, wipeleft, slideup, circleopen, pixelize,
   zoomin, …) overlaps it with the clip before.
 - **Text presets**: `hero`, `title`, `subtitle`, `lower-third`, `caption`,

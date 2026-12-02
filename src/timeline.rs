@@ -58,6 +58,7 @@ pub struct ClipSpec {
     pub zoom: Option<ZoomSpec>,
     pub transition: Option<TransitionSpec>,
     pub volume: Option<f64>,
+    pub speed: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -202,6 +203,9 @@ pub struct Clip {
     /// How this clip joins the one before it. Never set on the first clip.
     pub transition: Option<Transition>,
     pub volume: f64,
+    /// Playback rate of a video clip: 2 plays its source range in half the
+    /// time. `length` is already the rendered length.
+    pub speed: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -253,6 +257,28 @@ pub enum Preset {
     LowerThird,
     Caption,
     Kicker,
+}
+
+impl Preset {
+    /// Where the preset sits by default, as an ASS alignment (numpad layout).
+    pub fn align(self) -> u8 {
+        match self {
+            Preset::Hero | Preset::Title => 5,
+            Preset::Subtitle | Preset::Caption => 2,
+            Preset::LowerThird => 1,
+            Preset::Kicker => 8,
+        }
+    }
+
+    /// Distance from the top or bottom edge, as a fraction of the height.
+    pub fn margin_y(self) -> f64 {
+        match self {
+            Preset::Subtitle => 0.3,
+            Preset::LowerThird => 0.12,
+            Preset::Caption => 0.07,
+            _ => 0.08,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -452,6 +478,15 @@ const DEFAULT_FONT: &str = "Arial";
 const DEFAULT_ZOOM_OVER: Duration = Duration::from_millis(500);
 const DEFAULT_TRANSITION: Duration = Duration::from_millis(500);
 const MAX_ZOOM: f64 = 6.0;
+/// Reading time of a text: a base plus a per-word share, in seconds.
+const READ_BASE: f64 = 1.2;
+const READ_PER_WORD: f64 = 0.3;
+/// Share of a vertical video's height, from the bottom, under a feed's
+/// buttons and captions.
+const FEED_UI_HEIGHT: f64 = 0.2;
+/// `atempo` takes 0.5 to 100 in one filter.
+const MIN_SPEED: f64 = 0.5;
+const MAX_SPEED: f64 = 8.0;
 const MAX_TIME: Duration = Duration::from_secs(24 * 3600);
 /// ffmpeg's `xfade` refuses longer transitions.
 const MAX_TRANSITION: Duration = Duration::from_secs(60);
@@ -752,6 +787,68 @@ pub fn resolve(
     })
 }
 
+/// Taste problems in a valid timeline: it renders, but reads badly. `--check`
+/// reports them as `warnings` so the agent can fix them too.
+pub fn warnings(t: &Timeline) -> Vec<Issue> {
+    let mut found = Vec::new();
+    if matches!(t.clips[0].input, ClipInput::Color { .. })
+        && !t
+            .texts
+            .iter()
+            .any(|x| x.start.is_zero() && x.animate == Animate::None)
+    {
+        found.push(Issue::new(
+            "empty_first_frame",
+            "clips[0]",
+            "The video opens on an empty card; feeds such as X use the first frame as the thumbnail.",
+            "Open on the result or the product, or start a text at 0s with \"animate\": \"none\".",
+        ));
+    }
+    let vertical = t.height > t.width;
+    for (i, text) in t.texts.iter().enumerate() {
+        let path = format!("text[{}]", i);
+        let words = text.text.split_whitespace().count() as f64;
+        let needed = Duration::from_secs_f64(READ_BASE + READ_PER_WORD * words);
+        if text.length < needed {
+            found.push(Issue::new(
+                "text_too_short",
+                &path,
+                format!(
+                    "\"{}\" is on screen {}ms; reading it takes about {}ms.",
+                    text.text,
+                    text.length.as_millis(),
+                    needed.as_millis()
+                ),
+                "Keep a text 1.2s plus 0.3s per word, or cut words.",
+            ));
+        }
+        let align = text.align.unwrap_or(text.preset.align());
+        if vertical && align <= 3 && text.preset.margin_y() < FEED_UI_HEIGHT {
+            found.push(Issue::new(
+                "text_under_feed_ui",
+                &path,
+                "In a vertical video the bottom of the frame sits under the app's buttons and captions.",
+                "Use position \"center\" or \"top\".",
+            ));
+        }
+        let end = text.start + text.length;
+        if let Some(j) = t.texts[..i].iter().position(|o| {
+            o.align.unwrap_or(o.preset.align()) == align
+                && o.preset.margin_y() == text.preset.margin_y()
+                && o.start < end
+                && text.start < o.start + o.length
+        }) {
+            found.push(Issue::new(
+                "text_overlap",
+                &path,
+                format!("Shown in the same spot as text[{}] at the same time.", j),
+                "Move one with `position`, or make their times not overlap.",
+            ));
+        }
+    }
+    found
+}
+
 fn resolve_clip(
     clip: ClipSpec,
     index: usize,
@@ -910,6 +1007,30 @@ fn resolve_clip(
         return None;
     }
 
+    let speed = clip.speed.unwrap_or(1.0);
+    if !(MIN_SPEED..=MAX_SPEED).contains(&speed) {
+        issues.push(Issue::new(
+            "invalid_speed",
+            format!("{}.speed", path),
+            format!("Speed {} is out of range.", speed),
+            format!("Use {} to {}; 1 is unchanged, 3 skims through typing.", MIN_SPEED, MAX_SPEED),
+        ));
+    } else if speed != 1.0 && !matches!(input, ClipInput::Video { .. }) {
+        issues.push(Issue::new(
+            "speed_needs_video",
+            format!("{}.speed", path),
+            "Only a video clip has a speed.",
+            "Remove `speed`, or change the `length` of this clip.",
+        ));
+    }
+    let length = if matches!(input, ClipInput::Video { .. })
+        && (MIN_SPEED..=MAX_SPEED).contains(&speed)
+    {
+        length.div_f64(speed)
+    } else {
+        length
+    };
+
     let fit = match clip.fit.as_deref().unwrap_or("contain") {
         "contain" => Fit::Contain,
         "cover" => Fit::Cover,
@@ -991,6 +1112,7 @@ fn resolve_clip(
         zoom,
         transition,
         volume,
+        speed,
     })
 }
 
@@ -1657,6 +1779,88 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn speed_shortens_a_video_clip_and_only_a_video_clip() {
+        let dir = std::env::temp_dir().join("vidcapture_timeline_speed");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("typing.mp4"), b"").unwrap();
+        let probe = |_: &Path| -> Result<MediaInfo, String> {
+            Ok(MediaInfo {
+                duration: Some(Duration::from_secs(10)),
+                has_audio: true,
+                size: Some((640, 360)),
+            })
+        };
+        let json = r##"{"clips":[{"source":"typing.mp4","from":2,"to":8,"speed":3}]}"##;
+        let t = resolve(parse(json).unwrap(), &dir, &probe).unwrap();
+        assert_eq!(t.clips[0].length, Duration::from_secs(2));
+        assert_eq!(t.clips[0].speed, 3.0);
+        let json = r##"{"clips":[{"source":"typing.mp4","speed":1e-19}]}"##;
+        let issues = resolve(parse(json).unwrap(), &dir, &probe).unwrap_err();
+        assert_eq!(issues[0].code, "invalid_speed");
+        let json = r##"{"clips":[{"source":"typing.mp4","speed":20},{"color":"#000000","length":1,"speed":2}]}"##;
+        let issues = resolve(parse(json).unwrap(), &dir, &probe).unwrap_err();
+        let codes: Vec<_> = issues.iter().map(|i| (i.code, i.path.as_str())).collect();
+        assert_eq!(
+            codes,
+            vec![
+                ("invalid_speed", "clips[0].speed"),
+                ("speed_needs_video", "clips[1].speed")
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn warning_codes(json: &str) -> Vec<(&'static str, String)> {
+        warnings(&resolve_str(json).unwrap())
+            .into_iter()
+            .map(|i| (i.code, i.path))
+            .collect()
+    }
+
+    #[test]
+    fn warnings_flag_texts_that_read_badly() {
+        assert_eq!(
+            warning_codes(
+                r##"{"clips":[{"color":"#000000","length":6}],
+                     "text":[{"text":"Hi","from":0,"to":3,"animate":"none"},
+                             {"text":"Four words read slowly","from":1,"to":2,"position":"top"},
+                             {"text":"Same spot","from":2,"to":5}]}"##
+            ),
+            vec![
+                ("text_too_short", "text[1]".to_string()),
+                ("text_overlap", "text[2]".to_string())
+            ]
+        );
+        assert_eq!(
+            warning_codes(
+                r##"{"size":"1080x1920","clips":[{"color":"#000000","length":4}],
+                     "text":[{"text":"Low","from":1,"preset":"lower-third"}]}"##
+            ),
+            vec![
+                ("empty_first_frame", "clips[0]".to_string()),
+                ("text_under_feed_ui", "text[0]".to_string())
+            ]
+        );
+        // Same alignment, different heights: neither overlaps nor sits low.
+        assert_eq!(
+            warning_codes(
+                r##"{"size":"1080x1920","clips":[{"color":"#000000","length":4}],
+                     "text":[{"text":"Go","from":0,"animate":"none","preset":"subtitle"},
+                             {"text":"Now","from":0,"preset":"title"}]}"##
+            ),
+            vec![]
+        );
+        assert_eq!(
+            warning_codes(
+                r##"{"clips":[{"color":"#000000","length":4}],
+                     "text":[{"text":"Go","from":0,"animate":"none","preset":"subtitle"},
+                             {"text":"Under","from":1,"preset":"caption"}]}"##
+            ),
+            vec![]
+        );
     }
 
     #[test]

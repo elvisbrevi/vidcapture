@@ -59,6 +59,9 @@ pub fn run(args: RenderArgs) -> anyhow::Result<Option<PathBuf>> {
         )
     })?;
 
+    for w in timeline::warnings(&timeline) {
+        terminal::print_warning(&format!("{}: {} {}", w.path, w.message, w.hint));
+    }
     resolve_auto_zoom(&mut timeline, args.verbose)?;
 
     let quality = if args.preview {
@@ -113,7 +116,7 @@ pub fn run_zoom(args: ZoomArgs) -> anyhow::Result<()> {
     let range = args
         .validate_range(info.duration.unwrap_or(Duration::MAX))
         .map_err(anyhow::Error::msg)?;
-    let keys = follow_activity(&args.source, range.start, range.length, args.verbose)?;
+    let keys = follow_activity(&args.source, range.start, range.length, 1.0, args.verbose)?;
     println!(
         "{}",
         serde_json::to_string_pretty(&zoom::keys_to_json(&keys)).expect("keys are JSON")
@@ -137,6 +140,7 @@ fn check_report(resolved: &Result<Timeline, Vec<Issue>>) -> serde_json::Value {
             "bars": t.bars.len(),
             "audio": t.audio.len(),
             "effects": t.effects.len(),
+            "warnings": timeline::warnings(t).iter().map(Issue::to_json).collect::<Vec<_>>(),
         }),
         Err(issues) => serde_json::json!({
             "ok": false,
@@ -155,7 +159,7 @@ fn resolve_auto_zoom(timeline: &mut Timeline, verbose: bool) -> anyhow::Result<(
             ClipInput::Video {
                 path, start, size, ..
             } => {
-                clip.zoom = follow_activity(path, *start, clip.length, verbose)?;
+                clip.zoom = follow_activity(path, *start, clip.length, clip.speed, verbose)?;
                 if let Some(size) = size {
                     let frame = (timeline.width, timeline.height);
                     zoom::fit_to_frame(&mut clip.zoom, *size, frame, clip.fit);
@@ -175,24 +179,29 @@ fn resolve_auto_zoom(timeline: &mut Timeline, verbose: bool) -> anyhow::Result<(
     Ok(())
 }
 
+/// Keyframes for `length` of rendered clip, which plays the source from
+/// `start` at `speed`: activity is read on the source's clock and planned on
+/// the clip's, so moves keep their normal pace.
 fn follow_activity(
     source: &Path,
     start: Duration,
     length: Duration,
+    speed: f64,
     verbose: bool,
 ) -> anyhow::Result<Vec<timeline::ZoomKey>> {
     let raw = temp_path("gray");
     let ran = run_ffmpeg(
-        zoom::build_activity_command(source, start, length, &raw),
+        zoom::build_activity_command(source, start, length.mul_f64(speed), &raw),
         &raw,
         verbose,
     );
     let bytes = ran.and_then(|_| Ok(std::fs::read(&raw)?));
     let _ = std::fs::remove_file(&raw);
-    Ok(zoom::plan(
-        &zoom::read_activity(&bytes?),
-        length.as_secs_f64(),
-    ))
+    let samples: Vec<_> = zoom::read_activity(&bytes?)
+        .into_iter()
+        .map(|(t, area)| (t / speed, area))
+        .collect();
+    Ok(zoom::plan(&samples, length.as_secs_f64()))
 }
 
 /// `columns x rows` evenly spaced frames of `video`, tiled into one image.

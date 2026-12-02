@@ -19,15 +19,21 @@ look at a preview, and render.
    Watch the footage's key moments as frames when you cannot tell what is
    on screen: `ffmpeg -ss 12 -i FILE -frames:v 1 -update 1 frame.png`.
 2. **Plan the beats before writing JSON.** Write a short beat sheet: second by
-   second, what is on screen, what text appears, which sound hits. Trailers
-   live on rhythm: cut and hit on the same instant.
+   second, what is on screen, what text appears, which sound hits. Use this
+   arc: **hook** (0–3s: the result or the "wow", so a viewer knows what the
+   product does before they scroll on) → **problem** (optional, one beat) →
+   **demo** (one result per clip) → **CTA** (name + one action). Trailers live
+   on rhythm: cut and hit on the same instant.
 3. **Write the timeline** next to the footage (paths are relative to it).
    `vidcapture render --schema` lists every field with its meaning; read it the
    first time.
 4. **Check**: `vidcapture render trailer.json --check`. It prints JSON; on
    `"ok": false`, every entry in `errors` has the field `path`, a `message`,
    and a `hint`. Fix them all and check again. On success it reports the total
-   `duration` — use it to verify the beat sheet.
+   `duration` — use it to verify the beat sheet — and `warnings` in the same
+   shape: texts too short to read, texts in the same spot at once, an empty
+   first frame, text under a vertical feed's buttons. Fix them unless the
+   user asked for that on purpose.
 5. **Preview**: `vidcapture render trailer.json --preview` writes
    `trailer_preview.mp4` and `trailer_preview.png`, a contact sheet of 8 frames.
    Look at the sheet: text readable and not overlapping, zooms framing the
@@ -50,18 +56,25 @@ look at a preview, and render.
 ## Style recipes
 
 **AI-model launch trailer (the X style)**, 15–30s, 1920x1080 or 1080x1920:
-1. 0–2s black `color` card. `kicker` with `typewriter` ("INTRODUCING"),
-   then a `hero` with `pop` on the name; `riser` under it, `hit` (or `boom`)
-   on the exact frame the hero appears.
-2. A `glitch` effect (0.2s) plus a `whoosh` into the first demo clip, joined
-   with `fadeblack` or `zoomin`.
-3. 3–4 demo clips of 2–4s each, each with one zoom toward the action
-   (scale 1.6–2.2) or `"zoom": "auto"`, each introduced by a `lower-third`
-   (`slide-left`) naming the capability. `whoosh` on every cut.
+1. 0–2.5s hook: the most impressive result on screen from frame one (the
+   finished output, the before/after), with a `hero` or `title` naming what
+   it is, starting at 0s. The first frame is the thumbnail in X's feed:
+   never open on an empty card. `hit` on the first cut.
+2. A short name beat: `kicker` with `typewriter` ("INTRODUCING"), then a
+   `hero` with `pop` on the name; `riser` under it, `hit` (or `boom`) on the
+   exact frame the hero appears. A `glitch` (0.2s) plus a `whoosh` into the
+   first demo clip, joined with `fadeblack` or `zoomin`.
+3. 3–4 demo clips of 2–3s each, each showing one result, not the work
+   before it: `speed` 3–4 over typing, loading, and waiting. One zoom toward
+   the action (scale 1.6–2.2) or `"zoom": "auto"`. Name each capability in
+   2–4 words, and vary it: alternate `lower-third` (`slide-left`) with a
+   centered `title` (`pop` or `focus`) so the beats do not all look the same.
+   `whoosh` on cuts, not on every one.
 4. Cinema letterbox through the demo part: two black `bars`, top and bottom,
    height ≈ 8% of the frame.
-5. End card: `color` clip, `title` with `glitch` or `focus`, `subtitle` with
-   `slide-up` for the tagline/URL, `boom` + a `flash` effect (0.3s) on the reveal.
+5. End card: `color` clip of at least 2.5s, `title` with `glitch` or
+   `focus`, `subtitle` with `slide-up` for the one action (URL or install
+   command), `boom` + a `flash` effect (0.3s) on the reveal.
 6. Music on the whole timeline with `fade_in` 1s, `fade_out` 1.5s and
    `duck: true`, so the effects and any voice cut through.
 
@@ -79,6 +92,16 @@ text with `position: "top"` or `"bottom"`; fast cuts (1.5–2.5s).
 - Give every text at least 1.2s plus 0.3s per word on screen.
 - Hit sounds land exactly on a cut or a text's `from`; a riser ends there.
 - Zoom in before the action happens (start the move ~0.4s early) and hold.
+- Show results, not typing: a command or form that takes 6s to fill plays at
+  `speed` 3, and the result it produces stays at 1. Zoom times are on the
+  sped-up clock, so give a sped-up clip `"zoom": "auto"` rather than pasting
+  `vidcapture zoom` output.
+- Vary the rhythm: cut on every 2nd or 4th beat or on musical phrases, not on
+  every beat, and do not stack zoom + glitch + fast text on the same moment.
+- It must work muted: most feeds autoplay without sound, so the text alone
+  tells the story. Read the contact sheet as if there were no audio.
+- Vertical (1080x1920): keep text in the center band; the bottom fifth sits
+  under the app's buttons and captions.
 - Brand color: pass it as `accent` (lower-third box) and in `bars`.
 - Clips' own audio is usually noise in a trailer: `volume: 0` unless it is a
   voice or a meaningful sound.
