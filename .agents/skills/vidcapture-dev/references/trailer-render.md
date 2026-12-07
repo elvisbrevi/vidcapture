@@ -141,3 +141,18 @@ reading frames or levels back, not by reading the filter docs.
   and `eof_action=pass` after it.
 - Bars: `close` moves the bar from beyond its edge (overlay `y`), a gradient
   bar is a `geq` still with alpha, the accent a `drawbox` on the bar source.
+
+## Extra outputs and variants
+
+- `--web`, `--gif`, `--webm` and `--poster` are each one more ffmpeg pass over
+  the rendered mp4 (`build_extra_command` in `render.rs`), named with
+  `with_extension` (`trailer.web.mp4`, `trailer.poster.png`) and
+  `avoid_collision`. They never re-run the filter graph.
+- The GIF builds its palette in the same pass: `split[a][b];[a]palettegen[p];[b][p]paletteuse`.
+- The web copy caps the *shorter* side at 720 so vertical videos shrink too:
+  `scale='if(gt(iw,ih),-2,min(720,iw))':'if(gt(iw,ih),min(720,ih),-2)'`.
+- `--size`/`--variants` replace `spec.size` before `resolve`, so every
+  fraction-based layout and the frame's window recompute per size. A
+  variant's size goes into the file name, including a file given with `-o`.
+- Missing `libvpx-vp9`/`libopus` shows up as `Unknown encoder '…'` and is
+  mapped to an install hint in `run_ffmpeg`.

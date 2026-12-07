@@ -294,6 +294,12 @@ pub fn format_help_for(platform: Platform) -> String {
     help.push_str("        --schema             Print the timeline's JSON Schema (every field).\n");
     help.push_str("    -o, --output <PATH>      Output file or directory.\n");
     help.push_str("                             Default: <timeline>.mp4 beside the timeline.\n");
+    help.push_str("        --size <WxH>         Render at this size instead of the timeline's.\n");
+    help.push_str("        --variants <WxH,..>  One render per size: <name>_<W>x<H>.mp4.\n");
+    help.push_str("        --web                Also <name>.web.mp4: at most 720p, small, fast start.\n");
+    help.push_str("        --gif                Also <name>.gif: 480 px wide, 12 fps.\n");
+    help.push_str("        --webm               Also <name>.webm (VP9 + Opus).\n");
+    help.push_str("        --poster <TIME>      Also <name>.poster.png: the frame at TIME.\n");
     help.push_str("    -v, --verbose            Show ffmpeg output.\n");
     help.push_str("    Text needs an ffmpeg with libass; everything else needs only ffmpeg.\n\n");
 
@@ -371,6 +377,8 @@ pub fn format_help_for(platform: Platform) -> String {
     help.push_str("    vidcapture render trailer.json --check\n");
     help.push_str("    vidcapture render trailer.json --preview\n");
     help.push_str("    vidcapture render trailer.json\n");
+    help.push_str("    # One per feed, with web copies and a poster frame:\n");
+    help.push_str("    vidcapture render trailer.json --variants 1920x1080,1080x1920 --web --poster 2s\n");
 
     help
 }

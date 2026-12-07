@@ -19,34 +19,80 @@ use crate::{output, terminal, zoom};
 const SHEET_COLUMNS: u32 = 4;
 const SHEET_ROWS: u32 = 2;
 
-/// The rendered video's path; `None` for `--schema` and `--check`.
-pub fn run(args: RenderArgs) -> anyhow::Result<Option<PathBuf>> {
+/// Every file written; none for `--schema` and `--check`.
+pub fn run(args: RenderArgs) -> anyhow::Result<Vec<PathBuf>> {
     if args.schema {
         println!("{}", timeline::SCHEMA);
-        return Ok(None);
+        return Ok(vec![]);
     }
     let path = args
         .timeline
+        .clone()
         .expect("clap requires a timeline unless --schema");
     let json = std::fs::read_to_string(&path)
         .map_err(|e| anyhow::anyhow!("Cannot read timeline {}: {}", path.display(), e))?;
     let base_dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
 
-    let resolved = timeline::parse(&json)
-        .map_err(|issue| vec![issue])
-        .and_then(|spec| timeline::resolve(spec, &base_dir, &ffmpeg::probe_media));
+    // `--size` or each of `--variants` replaces the timeline's own size.
+    let sizes: Vec<Option<&String>> = if args.variants.is_empty() {
+        vec![args.size.as_ref()]
+    } else {
+        args.variants.iter().map(Some).collect()
+    };
+    let resolve_at = |size: Option<&String>| {
+        timeline::parse(&json)
+            .map_err(|issue| vec![issue])
+            .and_then(|mut spec| {
+                if let Some(size) = size {
+                    spec.size = Some(size.clone());
+                }
+                timeline::resolve(spec, &base_dir, &ffmpeg::probe_media)
+            })
+    };
 
     if args.check {
+        let resolved: Vec<_> = sizes.iter().map(|s| resolve_at(*s)).collect();
+        let report = if args.variants.is_empty() {
+            check_report(&resolved[0])
+        } else {
+            serde_json::Value::Object(
+                args.variants
+                    .iter()
+                    .zip(&resolved)
+                    .map(|(size, r)| (size.clone(), check_report(r)))
+                    .collect(),
+            )
+        };
         println!(
             "{}",
-            serde_json::to_string_pretty(&check_report(&resolved)).expect("report is JSON")
+            serde_json::to_string_pretty(&report).expect("report is JSON")
         );
-        if let Err(issues) = &resolved {
-            anyhow::bail!("timeline has {} problem(s)", issues.len());
+        let problems: usize = resolved
+            .iter()
+            .filter_map(|r| r.as_ref().err())
+            .map(Vec::len)
+            .sum();
+        if problems > 0 {
+            anyhow::bail!("timeline has {} problem(s)", problems);
         }
-        return Ok(None);
+        return Ok(vec![]);
     }
 
+    let mut written = vec![];
+    for size in sizes {
+        let variant = size.filter(|_| !args.variants.is_empty());
+        written.extend(render_one(&args, &path, resolve_at(size), variant)?);
+    }
+    Ok(written)
+}
+
+/// Render one size of the timeline, then the extra files asked for.
+fn render_one(
+    args: &RenderArgs,
+    path: &Path,
+    resolved: Result<Timeline, Vec<Issue>>,
+    variant: Option<&String>,
+) -> anyhow::Result<Vec<PathBuf>> {
     let mut timeline = resolved.map_err(|issues| {
         let lines: Vec<String> = issues
             .iter()
@@ -58,6 +104,15 @@ pub fn run(args: RenderArgs) -> anyhow::Result<Option<PathBuf>> {
             lines.join("\n")
         )
     })?;
+    if let Some(at) = args.poster
+        && at >= timeline.duration()
+    {
+        anyhow::bail!(
+            "--poster {}s is past the end of the {}s video",
+            ffmpeg::format_seconds(at),
+            ffmpeg::format_seconds(timeline.duration())
+        );
+    }
 
     for w in timeline::warnings(&timeline) {
         terminal::print_warning(&format!("{}: {} {}", w.path, w.message, w.hint));
@@ -69,8 +124,12 @@ pub fn run(args: RenderArgs) -> anyhow::Result<Option<PathBuf>> {
     } else {
         Quality::Final
     };
-    let output_path =
-        output::resolve_render_output_path(&path, args.output.as_deref(), args.preview)?;
+    let output_path = output::resolve_render_output_path(
+        path,
+        args.output.as_deref(),
+        args.preview,
+        variant.map(String::as_str),
+    )?;
 
     let ass_path = (!timeline.texts.is_empty()).then(|| temp_path("ass"));
     let result = (|| {
@@ -98,18 +157,37 @@ pub fn run(args: RenderArgs) -> anyhow::Result<Option<PathBuf>> {
 
     let seconds = timeline.duration().as_secs_f64();
     eprintln!("Rendered {:.1}s to {}", seconds, output_path.display());
+    let mut written = vec![output_path.clone()];
 
     if args.preview {
-        let sheet = output_path.with_extension("png");
-        let sheet = output::avoid_collision(&sheet);
+        let sheet = output::avoid_collision(&output_path.with_extension("png"));
         run_ffmpeg(
             build_sheet_command(&output_path, &sheet, timeline.duration()),
             &sheet,
             args.verbose,
         )?;
         eprintln!("Contact sheet saved to {}", sheet.display());
+        written.push(sheet);
     }
-    Ok(Some(output_path))
+    for (wanted, extension) in [
+        (args.web, "web.mp4"),
+        (args.gif, "gif"),
+        (args.webm, "webm"),
+        (args.poster.is_some(), "poster.png"),
+    ] {
+        if !wanted {
+            continue;
+        }
+        let file = output::avoid_collision(&output_path.with_extension(extension));
+        run_ffmpeg(
+            build_extra_command(&output_path, &file, args.poster),
+            &file,
+            args.verbose,
+        )?;
+        eprintln!("Saved {}", file.display());
+        written.push(file);
+    }
+    Ok(written)
 }
 
 pub fn run_zoom(args: ZoomArgs) -> anyhow::Result<()> {
@@ -251,6 +329,66 @@ fn build_sheet_command(video: &Path, sheet: &Path, length: Duration) -> std::pro
     cmd
 }
 
+/// The command that turns the rendered `video` into `file`: a web copy, a
+/// GIF, a WebM, or the `poster` frame, chosen by the file's extension.
+fn build_extra_command(
+    video: &Path,
+    file: &Path,
+    poster: Option<Duration>,
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new("ffmpeg");
+    cmd.args(["-y", "-hide_banner"]);
+    let name = file.to_string_lossy();
+    if name.ends_with(".poster.png") {
+        let at = ffmpeg::format_seconds(poster.unwrap_or_default());
+        cmd.args(["-ss", &at]).arg("-i").arg(video);
+        cmd.args(["-frames:v", "1", "-update", "1"]);
+    } else if name.ends_with(".gif") {
+        cmd.arg("-i").arg(video);
+        // One pass that builds its own palette keeps the colors clean.
+        cmd.args([
+            "-vf",
+            "fps=12,scale=480:-2:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse",
+            "-an",
+        ]);
+    } else if name.ends_with(".webm") {
+        cmd.arg("-i").arg(video);
+        cmd.args([
+            "-c:v",
+            "libvpx-vp9",
+            "-crf",
+            "32",
+            "-b:v",
+            "0",
+            "-row-mt",
+            "1",
+            "-c:a",
+            "libopus",
+        ]);
+    } else {
+        cmd.arg("-i").arg(video);
+        // The shorter side is at most 720 px, so vertical videos shrink too.
+        cmd.args([
+            "-vf",
+            "scale='if(gt(iw,ih),-2,min(720,iw))':'if(gt(iw,ih),min(720,ih),-2)'",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "26",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "copy",
+            "-movflags",
+            "+faststart",
+        ]);
+    }
+    cmd.arg(file);
+    cmd
+}
+
 /// Run one ffmpeg pass, removing `output` and explaining the failure if it fails.
 fn run_ffmpeg(cmd: std::process::Command, output_path: &Path, verbose: bool) -> anyhow::Result<()> {
     let platform = Platform::current();
@@ -289,6 +427,14 @@ fn run_ffmpeg(cmd: std::process::Command, output_path: &Path, verbose: bool) -> 
         if stderr.contains(&format!("No such filter: '{filter}'")) {
             anyhow::bail!(
                 "This ffmpeg has no {filter} filter, which {wants} needs. Update ffmpeg: {}",
+                platform.ffmpeg_install_command()
+            );
+        }
+    }
+    for (encoder, wants) in [("libvpx-vp9", "--webm"), ("libopus", "--webm")] {
+        if stderr.contains(&format!("Unknown encoder '{encoder}'")) {
+            anyhow::bail!(
+                "This ffmpeg has no {encoder} encoder, which {wants} needs. Update ffmpeg: {}",
                 platform.ffmpeg_install_command()
             );
         }

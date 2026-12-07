@@ -175,6 +175,10 @@ bars, audio layers, and effects placed on the rendered video's clock.
 vidcapture render trailer.json --check     # JSON report with errors and warnings, renders nothing
 vidcapture render trailer.json --preview   # trailer_preview.mp4 + .png contact sheet
 vidcapture render trailer.json             # trailer.mp4
+vidcapture render trailer.json --web --gif --webm --poster 2.2s
+                                           # + trailer.web.mp4 (≤720p), .gif, .webm, .poster.png
+vidcapture render trailer.json --variants 1920x1080,1080x1920,1080x1080
+                                           # trailer_1920x1080.mp4, trailer_1080x1920.mp4, …
 vidcapture render --schema                 # every field, as JSON Schema
 vidcapture zoom demo.mp4 --from 12s --to 20s   # auto-zoom keyframes to paste
 ```
