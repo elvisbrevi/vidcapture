@@ -86,7 +86,7 @@ reading frames or levels back, not by reading the filter docs.
 - Gradients inside text, real motion blur, and 3D are out of ffmpeg's reach:
   render them to an image or alpha clip and `overlay` it.
 - libass has no line spacing: `line_height` draws each line as its own
-  event at a computed `\pos`. A shadow with its own blur is a copy of the
+  event at a computed `\pos`, each entering up to 150 ms after the last. A shadow with its own blur is a copy of the
   text on layer 0 (`\bord0\shad0\blur`), since `\blur` on one event also
   softens the letters. `\pos`/`\move` are used only when the text moves
   from its default anchor, so existing timelines keep their ASS.
