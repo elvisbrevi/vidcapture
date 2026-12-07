@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use crate::ffmpeg::{escape_filter_value, format_seconds};
 use crate::timeline::{
-    Animate, AssColor, AudioInput, AudioLayer, BarPosition, ClipInput, Ease, EffectKind, Fit,
-    Preset, Sfx, Text, Timeline, ZoomKey,
+    Animate, AssColor, AudioInput, AudioLayer, Backdrop, BarPosition, Clip, ClipInput, Ease,
+    EffectKind, Fit, Frame, Preset, Sfx, Text, Timeline, Titlebar, ZoomKey,
 };
 
 /// Rendering quality: the final file, or a quick low-resolution check.
@@ -52,7 +52,7 @@ pub fn build_render_command(
                     .arg("-i")
                     .arg(path);
             }
-            ClipInput::Image { path } => {
+            ClipInput::Image { path, .. } => {
                 cmd.args([
                     "-loop",
                     "1",
@@ -99,7 +99,31 @@ pub fn build_render_command(
         }
     }
 
-    let graph = build_render_filter(timeline, &clip_inputs, &audio_inputs, ass_path, quality);
+    let backdrop_input = match &timeline.backdrop {
+        Some(Backdrop::Image(path)) => {
+            cmd.args([
+                "-loop",
+                "1",
+                "-framerate",
+                &timeline.fps.to_string(),
+                "-t",
+                &format_seconds(timeline.duration()),
+            ])
+            .arg("-i")
+            .arg(path);
+            Some(next_input)
+        }
+        _ => None,
+    };
+
+    let graph = build_render_filter(
+        timeline,
+        &clip_inputs,
+        &audio_inputs,
+        backdrop_input,
+        ass_path,
+        quality,
+    );
     cmd.arg("-filter_complex").arg(graph);
     cmd.args(["-map", "[vout]", "-map", "[aout]"]);
 
@@ -115,6 +139,215 @@ pub fn build_render_command(
     cmd.args(["-movflags", "+faststart"]);
     cmd.arg(output);
     cmd
+}
+
+/// Where a framed clip's window sits, in pixels of the output frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Window {
+    pub x: u32,
+    pub y: u32,
+    /// Size of the footage inside the window.
+    pub w: u32,
+    pub h: u32,
+    /// Height of the title bar above the footage; 0 without one.
+    pub bar: u32,
+}
+
+/// The window for footage of `source` size: as large as fits inside the
+/// padding, at the footage's own aspect ratio, centered.
+pub fn window(frame: &Frame, source: Option<(u32, u32)>, w: u32, h: u32) -> Window {
+    let even = |v: f64| ((v / 2.0).floor() as u32 * 2).max(2);
+    let pad = frame.padding * w.min(h) as f64;
+    let bar = if frame.titlebar.is_some() {
+        even(h as f64 * 0.032)
+    } else {
+        0
+    };
+    let (sw, sh) = source.unwrap_or((w, h));
+    let aspect = sw as f64 / sh as f64;
+    let room_w = w as f64 - 2.0 * pad;
+    let room_h = h as f64 - 2.0 * pad - bar as f64;
+    let cw = even(room_w.min(room_h * aspect));
+    let ch = even(cw as f64 / aspect);
+    Window {
+        x: (w - cw) / 2,
+        y: (h - ch - bar) / 2,
+        w: cw,
+        h: ch,
+        bar,
+    }
+}
+
+/// A source that draws its first frame once and repeats it for `length`:
+/// `geq` and `gblur` are slow per frame, and these images never change.
+fn still(source: &str, length: &str) -> String {
+    format!("{source},trim=end_frame=1,loop=loop=-1:size=1,trim=duration={length}")
+}
+
+/// `geq` coverage (0..1) of a rounded rectangle at `x`,`y` of size `w`x`h`.
+fn rounded(x: i64, y: i64, w: i64, h: i64, r: i64) -> String {
+    let r = r.min(w / 2).min(h / 2).max(0);
+    format!(
+        "clip({r}-hypot(max(max({}-X,X-{}),0),max(max({}-Y,Y-{}),0))+1,0,1)",
+        x + r,
+        x + w - 1 - r,
+        y + r,
+        y + h - 1 - r
+    )
+}
+
+/// A linear gradient through evenly spaced `colors` at a CSS `angle`.
+fn gradient_source(colors: &[AssColor], angle: f64, w: u32, h: u32, fps: u32) -> String {
+    let (dx, dy) = (angle.to_radians().sin(), -angle.to_radians().cos());
+    let reach = (w as f64 * dx.abs() + h as f64 * dy.abs()).max(1.0);
+    let p = format!("(0.5+((X-W/2)*{dx:.4}+(Y-H/2)*{dy:.4})/{reach:.1})");
+    let n = colors.len() - 1;
+    // A pixel of noise dithers the 8-bit steps a dark gradient bands into.
+    let channel = |get: fn(&AssColor) -> u8| {
+        let mut e = format!("{}+random(0)*2-1", get(&colors[0]));
+        for k in 0..n {
+            let d = get(&colors[k + 1]) as i32 - get(&colors[k]) as i32;
+            if d != 0 {
+                write!(e, "+{d}*clip({p}*{n}-{k},0,1)").unwrap();
+            }
+        }
+        e
+    };
+    format!(
+        "color=c=black:s={w}x{h}:r={fps}:d=1,format=rgb24,geq=r='{}':g='{}':b='{}'",
+        channel(|c| c.r),
+        channel(|c| c.g),
+        channel(|c| c.b)
+    )
+}
+
+/// The parts that put clip `i` (ffmpeg input `k`) in a window over `[bg<i>]`,
+/// ending in `[f<i>]`: the footage with its title bar and border, its corners
+/// rounded by an alpha mask, over a blurred shadow.
+#[allow(clippy::too_many_arguments)]
+fn framed(
+    parts: &mut Vec<String>,
+    i: usize,
+    k: usize,
+    speed: &str,
+    frame: &Frame,
+    source: Option<(u32, u32)>,
+    t: &Timeline,
+    length: &str,
+) {
+    let fps = t.fps;
+    let win = window(frame, source, t.width, t.height);
+    let (cw, wh) = (win.w, win.h + win.bar);
+    let r = frame.radius as i64;
+    let image = |size: (i64, i64), format: &str, geq: String| {
+        still(
+            &format!(
+                "color=c=black:s={}x{}:r={fps}:d=1,format={format},geq={geq}",
+                size.0, size.1
+            ),
+            length,
+        )
+    };
+
+    let mut window_chain = format!(
+        "[{k}:v]{speed}scale={}:{},fps={fps},format=yuv420p",
+        win.w, win.h
+    );
+    if win.bar > 0 {
+        write!(window_chain, ",pad={cw}:{wh}:0:{}:color=0x2c2c30", win.bar).unwrap();
+    }
+    parts.push(format!("{window_chain}[w{i}]"));
+    let mut current = format!("w{i}");
+
+    let mut decor = Vec::new();
+    if frame.titlebar == Some(Titlebar::Macos) {
+        let b = win.bar as f64;
+        let (cy, rr) = (b / 2.0, b * 0.18);
+        let cx: Vec<f64> = (0..3).map(|n| b * 0.65 + n as f64 * b * 0.6).collect();
+        let dot = |n: usize| format!("clip({rr:.1}-hypot(X-{:.1},Y-{cy:.1})+1,0,1)", cx[n]);
+        let split = |a: u8, b: u8, c: u8| {
+            format!(
+                "if(lt(X,{:.1}),{a},if(lt(X,{:.1}),{b},{c}))",
+                (cx[0] + cx[1]) / 2.0,
+                (cx[1] + cx[2]) / 2.0
+            )
+        };
+        decor.push(image(
+            (cw as i64, win.bar as i64),
+            "rgba",
+            format!(
+                "r='{}':g='{}':b='{}':a='255*({}+{}+{})'",
+                split(0xff, 0xfe, 0x28),
+                split(0x5f, 0xbc, 0xc8),
+                split(0x57, 0x2e, 0x40),
+                dot(0),
+                dot(1),
+                dot(2)
+            ),
+        ));
+    }
+    if let Some(c) = frame.border {
+        let bw = (t.height as i64 / 540).max(1);
+        decor.push(image(
+            (cw as i64, wh as i64),
+            "rgba",
+            format!(
+                "r={}:g={}:b={}:a='{}*({}-{})'",
+                c.r,
+                c.g,
+                c.b,
+                255 - c.alpha as i64,
+                rounded(0, 0, cw as i64, wh as i64, r),
+                rounded(
+                    bw,
+                    bw,
+                    cw as i64 - 2 * bw,
+                    wh as i64 - 2 * bw,
+                    (r - bw).max(0)
+                )
+            ),
+        ));
+    }
+    for (n, source) in decor.into_iter().enumerate() {
+        parts.push(format!("{source}[d{i}_{n}]"));
+        parts.push(format!("[{current}][d{i}_{n}]overlay=0:0[w{i}_{n}]"));
+        current = format!("w{i}_{n}");
+    }
+
+    parts.push(format!(
+        "{}[m{i}]",
+        image(
+            (cw as i64, wh as i64),
+            "gray",
+            format!("lum='255*{}'", rounded(0, 0, cw as i64, wh as i64, r))
+        )
+    ));
+    parts.push(format!("[{current}][m{i}]alphamerge[wa{i}]"));
+
+    let mut under = format!("bg{i}");
+    if frame.shadow_opacity > 0.0 {
+        let blur = frame.shadow_blur as i64;
+        let m = 2 * blur;
+        let mut shadow = format!(
+            "color=c=black:s={}x{}:r={fps}:d=1,format=yuva444p,geq=lum=16:cb=128:cr=128:a='{:.1}*{}'",
+            cw as i64 + 2 * m,
+            wh as i64 + 2 * m,
+            255.0 * frame.shadow_opacity,
+            rounded(m, m, cw as i64, wh as i64, r)
+        );
+        if blur > 0 {
+            write!(shadow, ",gblur=sigma={}", blur as f64 / 2.0).unwrap();
+        }
+        parts.push(format!("{}[s{i}]", still(&shadow, length)));
+        let (ox, oy) = frame.shadow_offset;
+        parts.push(format!(
+            "[bg{i}][s{i}]overlay={}:{}[bs{i}]",
+            win.x as i64 - m + ox as i64,
+            win.y as i64 - m + oy as i64
+        ));
+        under = format!("bs{i}");
+    }
+    parts.push(format!("[{under}][wa{i}]overlay={}:{}[f{i}]", win.x, win.y));
 }
 
 /// `setpts` that plays a clip at `speed`; nothing at normal speed.
@@ -143,7 +376,8 @@ fn audio_speed(mut speed: f64) -> String {
 /// The whole `-filter_complex` graph: clips joined into `[vout]`/`[aout]`.
 ///
 /// `clip_inputs` and `audio_inputs` give the ffmpeg input index of each clip
-/// and audio layer, `None` for the ones generated inside the graph.
+/// and audio layer, `None` for the ones generated inside the graph;
+/// `backdrop_input` that of a background image.
 ///
 /// shortcut: the graph is passed inline; a timeline with hundreds of layers
 /// could pass Windows' 32k command-line limit, then switch to a script file.
@@ -151,12 +385,46 @@ pub fn build_render_filter(
     t: &Timeline,
     clip_inputs: &[Option<usize>],
     audio_inputs: &[Option<usize>],
+    backdrop_input: Option<usize>,
     ass_path: Option<&Path>,
     quality: Quality,
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
     let (w, h, fps) = (t.width, t.height, t.fps);
     let total = format_seconds(t.duration());
+
+    // One backdrop for the whole video, cut per clip, so an aurora keeps
+    // turning across cuts.
+    let on_backdrop = |c: &Clip| {
+        !matches!(c.input, ClipInput::Color { .. })
+            && (c.frame.is_some() || (t.backdrop.is_some() && c.fit == Fit::Contain))
+    };
+    let uses = t.clips.iter().filter(|c| on_backdrop(c)).count();
+    if let (Some(backdrop), true) = (&t.backdrop, uses > 0) {
+        let source = match backdrop {
+            Backdrop::Gradient { colors, angle } => {
+                still(&gradient_source(colors, *angle, w, h, fps), &total)
+            }
+            Backdrop::Aurora(colors) => {
+                let mut src = format!(
+                    "gradients=s={w}x{h}:r={fps}:d={total}:n={}:x0=0:y0=0:x1={w}:y1={h}:speed=0.003",
+                    colors.len()
+                );
+                for (k, c) in colors.iter().enumerate() {
+                    write!(src, ":c{}=0x{:02x}{:02x}{:02x}", k, c.r, c.g, c.b).unwrap();
+                }
+                src
+            }
+            Backdrop::Image(_) => format!(
+                "[{}:v]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},fps={fps}",
+                backdrop_input.expect("an image backdrop has an input")
+            ),
+        };
+        let outs: String = (0..uses).map(|j| format!("[bgs{}]", j)).collect();
+        parts.push(format!("{source},format=yuv420p,split={uses}{outs}"));
+    }
+    let spans = t.spans();
+    let mut next_backdrop = 0;
 
     // Each clip becomes [v<i>] and [a<i>], already at the output's size,
     // frame rate, and audio format. Video is on concat's timebase (AVTB), so
@@ -166,6 +434,36 @@ pub fn build_render_filter(
         let source = match (&clip.input, clip_inputs[i]) {
             (ClipInput::Color { color }, _) => {
                 format!("color=c={}:s={}x{}:r={}:d={}", color, w, h, fps, length)
+            }
+            (_, Some(k)) if on_backdrop(clip) => {
+                let bg = if t.backdrop.is_some() {
+                    next_backdrop += 1;
+                    format!(
+                        "[bgs{}]trim=start={}:duration={length},setpts=PTS-STARTPTS",
+                        next_backdrop - 1,
+                        format_seconds(spans[i].2)
+                    )
+                } else {
+                    format!("color=c={}:s={w}x{h}:r={fps}:d={length}", t.background)
+                };
+                parts.push(format!("{bg}[bg{i}]"));
+                let speed = video_speed(clip.speed);
+                match &clip.frame {
+                    Some(frame) => {
+                        let size = match &clip.input {
+                            ClipInput::Video { size, .. } | ClipInput::Image { size, .. } => *size,
+                            ClipInput::Color { .. } => None,
+                        };
+                        framed(&mut parts, i, k, &speed, frame, size, t, &length)
+                    }
+                    None => {
+                        parts.push(format!(
+                            "[{k}:v]{speed}scale={w}:{h}:force_original_aspect_ratio=decrease,fps={fps}[c{i}]"
+                        ));
+                        parts.push(format!("[bg{i}][c{i}]overlay=(W-w)/2:(H-h)/2[f{i}]"));
+                    }
+                }
+                format!("[f{i}]null")
             }
             (_, Some(k)) => {
                 let fit = match clip.fit {
@@ -787,6 +1085,7 @@ mod tests {
             t,
             &clips,
             &audio,
+            None,
             Some(Path::new("/tmp/t.ass")),
             Quality::Final,
         )
@@ -824,6 +1123,115 @@ mod tests {
         assert!(g.contains("anullsrc=r=48000:cl=stereo:d=1.000"), "{}", g);
         assert!(g.contains("[l0lead][l0body]concat=n=2:v=0:a=1"), "{}", g);
         assert!(g.ends_with("alimiter=limit=0.95:level=0[aout]"), "{}", g);
+    }
+
+    /// `json`'s clips as videos with input 0, 1, … and the given frame size.
+    fn video_graph(json: &str, size: (u32, u32)) -> String {
+        let mut t = timeline(json);
+        for c in &mut t.clips {
+            c.input = ClipInput::Video {
+                path: "demo.mp4".into(),
+                start: Duration::ZERO,
+                has_audio: false,
+                size: Some(size),
+            };
+        }
+        let clips: Vec<_> = (0..t.clips.len()).map(Some).collect();
+        let audio: Vec<_> = t.audio.iter().map(|_| None).collect();
+        build_render_filter(&t, &clips, &audio, None, None, Quality::Final)
+    }
+
+    #[test]
+    fn without_frame_or_backdrop_a_video_is_letterboxed_as_before() {
+        let g = video_graph(
+            r##"{"clips":[{"color":"#000000","length":2}]}"##,
+            (1280, 800),
+        );
+        assert!(
+            g.starts_with("[0:v]scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=black,fps=30,setsar=1"),
+            "{}",
+            g
+        );
+        assert!(!g.contains("bgs") && !g.contains("alphamerge"), "{}", g);
+    }
+
+    #[test]
+    fn a_window_fits_the_footage_inside_the_padding_at_its_aspect() {
+        let mut f = Frame {
+            padding: 0.08,
+            radius: 18,
+            shadow_blur: 60,
+            shadow_opacity: 0.5,
+            shadow_offset: (0, 24),
+            border: None,
+            titlebar: None,
+        };
+        // 1080 - 2*86.4 = 907 high at 16:10 → 1450 wide.
+        let w = window(&f, Some((1280, 800)), 1920, 1080);
+        assert_eq!(
+            w,
+            Window {
+                x: 235,
+                y: 87,
+                w: 1450,
+                h: 906,
+                bar: 0
+            }
+        );
+        f.titlebar = Some(Titlebar::Macos);
+        let w = window(&f, Some((1280, 800)), 1920, 1080);
+        assert_eq!((w.h + w.bar, w.bar), (906, 34));
+    }
+
+    #[test]
+    fn a_framed_clip_is_masked_and_laid_over_a_shadow_on_the_backdrop() {
+        let mut t = timeline(
+            r##"{"background":{"gradient":["#000000","#ff0000"],"angle":90},
+                 "frame":{"radius":20,"titlebar":"plain"},
+                 "clips":[{"color":"#000000","length":2},{"color":"#111111","length":2,"transition":{"type":"fade","length":0.5}}]}"##,
+        );
+        let frame = Frame {
+            padding: 0.08,
+            radius: 20,
+            shadow_blur: 60,
+            shadow_opacity: 0.5,
+            shadow_offset: (0, 24),
+            border: None,
+            titlebar: Some(Titlebar::Plain),
+        };
+        for c in &mut t.clips {
+            c.input = ClipInput::Video {
+                path: "demo.mp4".into(),
+                start: Duration::ZERO,
+                has_audio: false,
+                size: Some((1920, 1080)),
+            };
+            c.frame = Some(frame);
+        }
+        let g = build_render_filter(&t, &[Some(0), Some(1)], &[], None, None, Quality::Final);
+        // One gradient, drawn once, split between the two clips, the second
+        // cut from where it starts showing.
+        assert!(
+            g.contains("format=rgb24,geq=r='0+random(0)*2-1+255*clip("),
+            "{}",
+            g
+        );
+        assert!(
+            g.contains(",trim=end_frame=1,loop=loop=-1:size=1,"),
+            "{}",
+            g
+        );
+        assert!(g.contains("split=2[bgs0][bgs1]"), "{}", g);
+        assert!(
+            g.contains("[bgs1]trim=start=1.500:duration=2.000,setpts=PTS-STARTPTS[bg1]"),
+            "{}",
+            g
+        );
+        assert!(g.contains(",pad=1552:906:0:34:color=0x2c2c30[w0]"), "{}", g);
+        assert!(g.contains("[w0][m0]alphamerge[wa0]"), "{}", g);
+        assert!(g.contains("gblur=sigma=30"), "{}", g);
+        assert!(g.contains("[bs0][wa0]overlay=184:87[f0]"), "{}", g);
+        assert!(g.contains("[f0]null,setsar=1,format=yuv420p"), "{}", g);
     }
 
     #[test]

@@ -165,8 +165,23 @@ fn resolve_auto_zoom(timeline: &mut Timeline, verbose: bool) -> anyhow::Result<(
                 path, start, size, ..
             } => {
                 clip.zoom = follow_activity(path, *start, clip.length, clip.speed, verbose)?;
-                if let Some(size) = size {
-                    let frame = (timeline.width, timeline.height);
+                let frame = (timeline.width, timeline.height);
+                if let Some(f) = &clip.frame {
+                    let win = compose::window(f, *size, frame.0, frame.1);
+                    let rect = (
+                        win.x as f64,
+                        (win.y + win.bar) as f64,
+                        win.w as f64,
+                        win.h as f64,
+                    );
+                    zoom::fit_to_rect(&mut clip.zoom, rect, frame);
+                    // The window is smaller than the frame: zoom in that much
+                    // further to show the footage as closely; zoom out to 1.
+                    let grow = frame.0 as f64 / win.w as f64;
+                    for k in clip.zoom.iter_mut().filter(|k| k.scale > 1.0) {
+                        k.scale = (k.scale * grow).min(6.0);
+                    }
+                } else if let Some(size) = size {
                     zoom::fit_to_frame(&mut clip.zoom, *size, frame, clip.fit);
                 }
                 eprintln!(
@@ -246,6 +261,12 @@ fn run_ffmpeg(cmd: std::process::Command, output_path: &Path, verbose: bool) -> 
         anyhow::bail!(
             "{}",
             platform.missing_filter_message("ass", "libass", "timeline texts")
+        );
+    }
+    if stderr.contains("No such filter: 'gradients'") {
+        anyhow::bail!(
+            "This ffmpeg is older than 4.4 and has no gradients filter, which an aurora background needs. Update ffmpeg: {}",
+            platform.ffmpeg_install_command()
         );
     }
     // The tail holds the error; the head is the long filtergraph echo. A

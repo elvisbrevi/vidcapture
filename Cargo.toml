@@ -1,6 +1,6 @@
 [package]
 name = "vidcapture"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 description = "Cross-platform CLI to record screen and audio, cut videos precisely, add timed labels, and render trailers from a JSON timeline, with ffmpeg."
 license = "MIT"
@@ -9,7 +9,7 @@ homepage = "https://vidcapture.elvisbrevi.cl"
 authors = ["Elvis Brevi <elvisbrevi@gmail.com>"]
 keywords = ["screen-recording", "ffmpeg", "cross-platform", "cli", "video"]
 categories = ["command-line-utilities", "multimedia"]
-exclude = ["evidence/**", "landing/**", ".github/**"]
+exclude = ["evidence/**", "landing/**", ".github/**", "examples/**"]
 build = "build.rs"
 
 [dependencies]

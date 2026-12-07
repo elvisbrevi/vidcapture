@@ -40,6 +40,20 @@ reading frames or levels back, not by reading the filter docs.
   `scale=...,crop=...` reference and comparing; a command-argument test cannot
   show the anchoring bug above.
 
+## Frame and backdrop
+
+- Anything static (the window's rounded-corner mask, border, title-bar dots,
+  shadow, a gradient backdrop) is drawn once by `geq`/`gblur` on a one-frame
+  source and repeated with `trim=end_frame=1,loop=loop=-1:size=1,trim=duration=L`.
+  `geq` per frame at 1080p is many times slower.
+- Corners: `alphamerge` a gray mask onto the window, then `overlay` it on the
+  backdrop; the decor (border, dots) is overlaid before the mask so the mask
+  clips it too.
+- `gradients` rotates even at its minimum `speed` (1e-5), and its first frame
+  ignores `x0..y1`; use it only for the aurora, and `geq` for a still gradient.
+- One backdrop stream runs for the whole video, `split` per clip and cut with
+  `trim=start=<visible_from>`, so an aurora does not jump at a cut.
+
 ## Audio layers
 
 - Place a sound at a time by concatenating `anullsrc=...:d=<start>` before it.

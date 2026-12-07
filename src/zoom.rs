@@ -205,13 +205,18 @@ pub fn fit_to_frame(keys: &mut [ZoomKey], source: (u32, u32), frame: (u32, u32),
         Fit::Cover => (w / sw).max(h / sh),
     };
     let (dw, dh) = (sw * s, sh * s);
+    fit_to_rect(keys, ((w - dw) / 2.0, (h - dh) / 2.0, dw, dh), frame);
+}
+
+/// Move keyframe centers from the source's frame to where it is drawn in the
+/// output frame: `rect` is its `(x, y, width, height)` in pixels.
+pub fn fit_to_rect(keys: &mut [ZoomKey], rect: (f64, f64, f64, f64), frame: (u32, u32)) {
+    let (w, h) = (frame.0 as f64, frame.1 as f64);
+    let (x0, y0, dw, dh) = rect;
     let round = |v: f64| (v.clamp(0.0, 1.0) * 100.0).round() / 100.0;
     for k in keys {
         if let Some((x, y)) = k.center {
-            k.center = Some((
-                round(((w - dw) / 2.0 + x * dw) / w),
-                round(((h - dh) / 2.0 + y * dh) / h),
-            ));
+            k.center = Some((round((x0 + x * dw) / w), round((y0 + y * dh) / h)));
         }
     }
 }

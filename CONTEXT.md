@@ -72,6 +72,10 @@ _Avoid_: shot, scene, segment (a segment is interval mode's)
 One entry in a timeline's `audio`: a music or sound file, or a built-in sound effect, placed at a time on the timeline. A ducked audio layer gets quieter whenever any other sound plays.
 _Avoid_: track, stem, channel
 
+**Frame**:
+The window a clip is shown in: its footage inset from the edges, with rounded corners, a shadow, and optionally a border and a title bar, over the timeline's background. Only video and image clips are framed.
+_Avoid_: border, chrome, mockup
+
 **Zoom keyframe**:
 One move of a clip's zoom: when it starts, how long it takes, and the scale and center it reaches. Keyframes are measured from the start of their clip and never overlap.
 _Avoid_: camera move, pan point

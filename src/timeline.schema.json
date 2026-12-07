@@ -8,12 +8,54 @@
   "$defs": {
     "time": { "type": ["number", "string"], "description": "Seconds, or a timespec such as \"2.5s\"." },
     "clockTime": { "type": ["number", "string"], "description": "A time on the rendered video: seconds, a timespec, \"end\", or a clip's \"<id>.start\" / \"<id>.end\", each optionally followed by +/- a time (\"chat.start+0.3\", \"end-0.5s\"). A clip starts and ends in the middle of its transitions; `--check` lists every clip's start and end." },
-    "color": { "type": "string", "description": "#RRGGBB with an optional @alpha (\"#000000@0.6\"). ffmpeg color names also work for bars and backgrounds." }
+    "color": { "type": "string", "description": "#RRGGBB with an optional @alpha (\"#000000@0.6\"). ffmpeg color names also work for bars and backgrounds." },
+    "frame": {
+      "description": "\"window\" (the defaults below), \"none\", or a window with its own settings. The window takes the footage's aspect ratio, as large as fits inside the padding. Zoom moves the whole picture, window and background together: a scale of about 1.2 fills the frame with the window.",
+      "oneOf": [
+        { "enum": ["window", "none"] },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "style": { "enum": ["window", "none"] },
+            "padding": { "type": "number", "minimum": 0, "maximum": 0.3, "description": "Margin around the window, as a fraction of the frame's shorter side. Default 0.08." },
+            "radius": { "type": "integer", "minimum": 0, "maximum": 200, "description": "Corner radius in pixels. Default 18." },
+            "shadow": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "blur": { "type": "integer", "minimum": 0, "maximum": 200, "description": "Pixels. Default 60." },
+                "opacity": { "type": "number", "minimum": 0, "maximum": 1, "description": "Default 0.5; 0 draws no shadow." },
+                "offset": { "type": "array", "items": { "type": "integer", "minimum": -200, "maximum": 200 }, "minItems": 2, "maxItems": 2, "description": "[x, y] in pixels. Default [0, 24]." }
+              }
+            },
+            "border": { "$ref": "#/$defs/color", "description": "Thin line around the window, e.g. \"#ffffff@0.12\". Default none." },
+            "titlebar": { "enum": ["macos", "plain"], "description": "A dark title bar above the footage, with macOS's three buttons or plain; for recordings of a kiosk or --app window, which have none." }
+          }
+        }
+      ]
+    }
   },
   "properties": {
     "size": { "type": "string", "description": "Output WIDTHxHEIGHT, even numbers. Default: the first video clip's size, else 1920x1080. Use 1080x1920 for vertical." },
     "fps": { "type": "integer", "minimum": 1, "maximum": 120, "description": "Default 30." },
-    "background": { "$ref": "#/$defs/color", "description": "Letterbox color for clips that do not fill the frame. Default black." },
+    "background": {
+      "description": "What shows around clips that do not fill the frame and behind framed ones. A color (default black), or exactly one of: a gradient, a slowly turning aurora, or an image.",
+      "oneOf": [
+        { "$ref": "#/$defs/color" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "gradient": { "type": "array", "items": { "$ref": "#/$defs/color" }, "minItems": 2, "maxItems": 8, "description": "Colors evenly spread along `angle`, e.g. [\"#1e1b2e\", \"#3b1f4a\"]." },
+            "angle": { "type": "number", "description": "Gradient direction in CSS degrees: 0 points up, 90 right, 135 (default) toward the bottom right." },
+            "aurora": { "type": "array", "items": { "$ref": "#/$defs/color" }, "minItems": 2, "maxItems": 8, "description": "A gradient of these colors that turns slowly through the whole video. Needs ffmpeg 4.4 or newer." },
+            "image": { "type": "string", "description": "Image file, scaled to cover the frame." }
+          }
+        }
+      ]
+    },
+    "frame": { "$ref": "#/$defs/frame", "description": "Shows every video and image clip in a window with rounded corners and a shadow, over `background`. Color clips are never framed. A clip's own `frame` overrides it." },
     "font": { "type": "string", "description": "Font family for all text, as installed on the system. Default Arial." },
     "clips": {
       "type": "array",
@@ -23,6 +65,7 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
+          "frame": { "$ref": "#/$defs/frame", "description": "This clip's window, overriding the timeline's `frame`; \"none\" shows it unframed." },
           "id": { "type": "string", "pattern": "^[A-Za-z0-9_-]+$", "description": "Name other times refer to, e.g. \"chat\" for \"chat.start+0.3\". Unique; \"end\" is reserved." },
           "source": { "type": "string", "description": "Video or image (png, jpg, webp, bmp) file." },
           "color": { "$ref": "#/$defs/color", "description": "Solid color card, e.g. for a title on black." },
@@ -45,7 +88,7 @@
                   "properties": {
                     "at": { "$ref": "#/$defs/time", "description": "When the move starts." },
                     "scale": { "type": "number", "minimum": 1, "maximum": 6, "description": "1 is the full frame, 2 shows half of it. Default: keep the previous scale." },
-                    "center": { "type": "array", "items": { "type": "number", "minimum": 0, "maximum": 1 }, "minItems": 2, "maxItems": 2, "description": "[x, y] fractions of the frame to keep in view. Default: keep the previous center (starts at [0.5, 0.5])." },
+                    "center": { "type": "array", "items": { "type": "number", "minimum": 0, "maximum": 1 }, "minItems": 2, "maxItems": 2, "description": "[x, y] fractions of the output frame (window included) to keep in view. Default: keep the previous center (starts at [0.5, 0.5])." },
                     "over": { "$ref": "#/$defs/time", "description": "How long the move takes. Default 0.5s." },
                     "ease": { "enum": ["smooth", "linear", "snap"], "description": "smooth (default) eases in and out; snap starts fast and settles." }
                   }

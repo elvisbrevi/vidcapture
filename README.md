@@ -184,6 +184,13 @@ vidcapture zoom demo.mp4 --from 12s --to 20s   # auto-zoom keyframes to paste
   plays a video clip faster or slower, e.g. 3 to skim through typing. A clip's
   `transition` (fade, fadeblack, wipeleft, slideup, circleopen, pixelize,
   zoomin, …) overlaps it with the clip before.
+- **Product frame**: `"frame": "window"` (or `{ "padding": 0.08, "radius":
+  18, "shadow": { "blur": 60, "opacity": 0.5, "offset": [0, 24] }, "border":
+  "#ffffff@0.12", "titlebar": "macos" }`) shows every video and image clip in
+  a window with rounded corners and a shadow; a clip's `"frame": "none"`
+  opts out. `background` takes a color or `{ "gradient": ["#1e1b2e",
+  "#3b1f4a"], "angle": 135 }`, `{ "aurora": [...] }` (slowly turning), or
+  `{ "image": "bg.png" }`. Zoom moves window and background together.
 - **Times tied to clips**: give a clip an `id` and place anything on it:
   `"from": "chat.start+0.3"`, `"to": "chat.end"`, `"at": "end-1s"`. A clip
   starts and ends in the middle of its transitions, so texts on consecutive
@@ -197,6 +204,9 @@ vidcapture zoom demo.mp4 --from 12s --to 20s   # auto-zoom keyframes to paste
   sound plays.
 - **Zoom**: keyframes measured from the clip's start, each easing (`smooth`,
   `linear`, `snap`) to a `scale` and `center`; or `"zoom": "auto"`.
+
+[`examples/launch`](examples/launch) is a framed launch trailer built from a
+9-second recording: `vidcapture render examples/launch/trailer.json`.
 
 Text needs ffmpeg with libass (Homebrew's `ffmpeg-full` on macOS, as for
 `label`). The renderer's design is in

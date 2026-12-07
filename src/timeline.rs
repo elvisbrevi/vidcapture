@@ -24,7 +24,8 @@ use crate::cli::{parse_ffmpeg_color, parse_timespec};
 pub struct TimelineSpec {
     pub size: Option<String>,
     pub fps: Option<u32>,
-    pub background: Option<String>,
+    pub background: Option<BackgroundSpec>,
+    pub frame: Option<FrameSpec>,
     pub font: Option<String>,
     pub clips: Vec<ClipSpec>,
     #[serde(default)]
@@ -47,9 +48,53 @@ pub enum TimeSpec {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum BackgroundSpec {
+    Color(String),
+    Fill(FillSpec),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FillSpec {
+    pub gradient: Option<Vec<String>>,
+    pub angle: Option<f64>,
+    pub image: Option<PathBuf>,
+    pub aurora: Option<Vec<String>>,
+}
+
+/// `"none"`, or the window a clip is shown in.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum FrameSpec {
+    Style(String),
+    Window(WindowSpec),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowSpec {
+    pub style: Option<String>,
+    pub padding: Option<f64>,
+    pub radius: Option<u32>,
+    pub shadow: Option<ShadowSpec>,
+    pub border: Option<String>,
+    pub titlebar: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShadowSpec {
+    pub blur: Option<u32>,
+    pub opacity: Option<f64>,
+    pub offset: Option<[i32; 2]>,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClipSpec {
     pub id: Option<String>,
+    pub frame: Option<FrameSpec>,
     pub source: Option<PathBuf>,
     pub color: Option<String>,
     pub from: Option<TimeSpec>,
@@ -152,6 +197,9 @@ pub struct Timeline {
     pub height: u32,
     pub fps: u32,
     pub background: String,
+    /// A gradient or image behind framed and letterboxed clips, instead of
+    /// `background`.
+    pub backdrop: Option<Backdrop>,
     pub font: String,
     pub clips: Vec<Clip>,
     pub texts: Vec<Text>,
@@ -195,6 +243,39 @@ impl Timeline {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum Backdrop {
+    /// Colors evenly spread along `angle` (CSS degrees: 0 points up, 90 right).
+    Gradient {
+        colors: Vec<AssColor>,
+        angle: f64,
+    },
+    /// A gradient that turns slowly through the whole video.
+    Aurora(Vec<AssColor>),
+    Image(PathBuf),
+}
+
+/// The window a clip is shown in: its footage with rounded corners and a
+/// shadow, inset from the frame's edges.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Frame {
+    /// Margin around the window, as a fraction of the frame's shorter side.
+    pub padding: f64,
+    pub radius: u32,
+    pub shadow_blur: u32,
+    pub shadow_opacity: f64,
+    pub shadow_offset: (i32, i32),
+    pub border: Option<AssColor>,
+    pub titlebar: Option<Titlebar>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Titlebar {
+    /// A dark bar with the three window buttons of macOS.
+    Macos,
+    Plain,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum ClipInput {
     Video {
         path: PathBuf,
@@ -205,6 +286,8 @@ pub enum ClipInput {
     },
     Image {
         path: PathBuf,
+        /// Frame size of the image, when ffprobe could read it.
+        size: Option<(u32, u32)>,
     },
     Color {
         color: String,
@@ -222,6 +305,8 @@ pub struct Clip {
     /// Name that times elsewhere on the timeline refer to (`"chat.start+0.3"`).
     pub id: Option<String>,
     pub input: ClipInput,
+    /// The window the clip is shown in; `None` fills the frame as before.
+    pub frame: Option<Frame>,
     pub length: Duration,
     pub fit: Fit,
     /// `"zoom": "auto"`: keyframes still to be worked out from the footage.
@@ -630,8 +715,15 @@ pub fn resolve(
         }
     }
     let ids: Vec<Option<String>> = spec.clips.iter().map(|c| c.id.clone()).collect();
-    for (i, clip) in spec.clips.into_iter().enumerate() {
+    let frame = spec
+        .frame
+        .and_then(|f| resolve_frame(f, "frame", &mut issues));
+    for (i, mut clip) in spec.clips.into_iter().enumerate() {
         let path = format!("clips[{}]", i);
+        let clip_frame = match clip.frame.take() {
+            Some(f) => resolve_frame(f, &format!("{}.frame", path), &mut issues),
+            None => frame,
+        };
         if let Some(c) = resolve_clip(
             clip,
             i,
@@ -643,6 +735,8 @@ pub fn resolve(
         ) {
             clips.push(Clip {
                 id: ids[i].clone(),
+                // A color card is the background itself: nothing to frame.
+                frame: clip_frame.filter(|_| !matches!(c.input, ClipInput::Color { .. })),
                 ..c
             });
         }
@@ -673,10 +767,14 @@ pub fn resolve(
         }
         None => DEFAULT_FPS,
     };
-    let background = spec
-        .background
-        .map(|c| color(&c, "background", &mut issues))
-        .unwrap_or_else(|| "black".to_string());
+    let (background, backdrop) = match spec.background {
+        None => ("black".to_string(), None),
+        Some(BackgroundSpec::Color(c)) => (color(&c, "background", &mut issues), None),
+        Some(BackgroundSpec::Fill(fill)) => (
+            "black".to_string(),
+            resolve_backdrop(fill, base_dir, &mut issues),
+        ),
+    };
 
     // A transition overlaps two clips, so it must fit inside both: inside the
     // previous clip after that clip's own incoming transition.
@@ -727,6 +825,7 @@ pub fn resolve(
             height,
             fps,
             background: String::new(),
+            backdrop: None,
             font: String::new(),
             clips: clips.clone(),
             texts: vec![],
@@ -844,6 +943,7 @@ pub fn resolve(
         height,
         fps,
         background,
+        backdrop,
         font: font.unwrap_or_else(|| DEFAULT_FONT.to_string()),
         clips,
         texts,
@@ -851,6 +951,171 @@ pub fn resolve(
         audio,
         effects,
     })
+}
+
+/// A window frame, or `None` for `"none"`.
+fn resolve_frame(spec: FrameSpec, path: &str, issues: &mut Vec<Issue>) -> Option<Frame> {
+    let w = match spec {
+        FrameSpec::Style(s) if s == "none" => return None,
+        FrameSpec::Style(s) if s == "window" => WindowSpec {
+            style: None,
+            padding: None,
+            radius: None,
+            shadow: None,
+            border: None,
+            titlebar: None,
+        },
+        FrameSpec::Style(s) => {
+            issues.push(Issue::new(
+                "invalid_frame",
+                path,
+                format!("Unknown frame '{}'.", s),
+                "Use \"window\", \"none\", or an object such as {\"padding\": 0.08, \"radius\": 18}.",
+            ));
+            return None;
+        }
+        FrameSpec::Window(w) => w,
+    };
+    match w.style.as_deref() {
+        None | Some("window") => {}
+        Some("none") => return None,
+        Some(other) => {
+            issues.push(Issue::new(
+                "invalid_frame",
+                format!("{}.style", path),
+                format!("Unknown frame style '{}'.", other),
+                "Use window or none.",
+            ));
+            return None;
+        }
+    }
+    let before = issues.len();
+    let mut check = |ok: bool, field: &str, hint: &str| {
+        if !ok {
+            issues.push(Issue::new(
+                "invalid_frame",
+                format!("{}.{}", path, field),
+                format!("Invalid {}.", field),
+                hint,
+            ));
+        }
+    };
+    let padding = w.padding.unwrap_or(0.08);
+    check(
+        (0.0..=0.3).contains(&padding),
+        "padding",
+        "A fraction of the frame's shorter side, 0 to 0.3; 0.08 by default.",
+    );
+    let radius = w.radius.unwrap_or(18);
+    check(
+        radius <= 200,
+        "radius",
+        "Corner radius in pixels, 0 to 200; 18 by default.",
+    );
+    let shadow = w.shadow.unwrap_or(ShadowSpec {
+        blur: None,
+        opacity: None,
+        offset: None,
+    });
+    let shadow_blur = shadow.blur.unwrap_or(60);
+    check(
+        shadow_blur <= 200,
+        "shadow.blur",
+        "Blur in pixels, 0 to 200; 60 by default.",
+    );
+    let shadow_opacity = shadow.opacity.unwrap_or(0.5);
+    check(
+        (0.0..=1.0).contains(&shadow_opacity),
+        "shadow.opacity",
+        "0 (no shadow) to 1; 0.5 by default.",
+    );
+    let [ox, oy] = shadow.offset.unwrap_or([0, 24]);
+    check(
+        ox.abs() <= 200 && oy.abs() <= 200,
+        "shadow.offset",
+        "[x, y] in pixels, each -200 to 200; [0, 24] by default.",
+    );
+    let titlebar = match w.titlebar.as_deref() {
+        None => None,
+        Some("macos") => Some(Titlebar::Macos),
+        Some("plain") => Some(Titlebar::Plain),
+        Some(_) => {
+            check(false, "titlebar", "Use macos or plain.");
+            None
+        }
+    };
+    let border = w
+        .border
+        .and_then(|b| ass_color(&b, &format!("{}.border", path), issues));
+    (issues.len() == before).then_some(Frame {
+        padding,
+        radius,
+        shadow_blur,
+        shadow_opacity,
+        shadow_offset: (ox, oy),
+        border,
+        titlebar,
+    })
+}
+
+fn resolve_backdrop(fill: FillSpec, base_dir: &Path, issues: &mut Vec<Issue>) -> Option<Backdrop> {
+    let colors = |list: Vec<String>, field: &str, issues: &mut Vec<Issue>| {
+        let path = format!("background.{}", field);
+        if !(2..=8).contains(&list.len()) {
+            issues.push(Issue::new(
+                "invalid_background",
+                &path,
+                format!("{} color(s) given.", list.len()),
+                "Give 2 to 8 colors, e.g. [\"#1e1b2e\", \"#3b1f4a\"].",
+            ));
+        }
+        let parsed: Vec<_> = list
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| ass_color(c, &format!("{}[{}]", path, i), issues))
+            .collect();
+        (parsed.len() == list.len() && (2..=8).contains(&list.len())).then_some(parsed)
+    };
+    let angle = fill.angle.unwrap_or(135.0);
+    let backdrop = match (fill.gradient, fill.aurora, fill.image) {
+        (Some(g), None, None) => {
+            colors(g, "gradient", issues).map(|colors| Backdrop::Gradient { colors, angle })
+        }
+        (None, Some(a), None) => colors(a, "aurora", issues).map(Backdrop::Aurora),
+        (None, None, Some(image)) => {
+            let file = base_dir.join(image);
+            if file.is_file() {
+                Some(Backdrop::Image(file))
+            } else {
+                issues.push(Issue::new(
+                    "source_not_found",
+                    "background.image",
+                    format!("File not found: {}", file.display()),
+                    "Paths are relative to the timeline file's folder.",
+                ));
+                None
+            }
+        }
+        _ => {
+            issues.push(Issue::new(
+                "invalid_background",
+                "background",
+                "A background object needs exactly one of gradient, aurora, or image.",
+                "E.g. {\"gradient\": [\"#1e1b2e\", \"#3b1f4a\"], \"angle\": 135}.",
+            ));
+            None
+        }
+    };
+    if fill.angle.is_some() && matches!(backdrop, Some(Backdrop::Aurora(_) | Backdrop::Image(_))) {
+        issues.push(Issue::new(
+            "invalid_background",
+            "background.angle",
+            "`angle` only applies to a gradient.",
+            "Remove it, or use gradient.",
+        ));
+        return None;
+    }
+    backdrop
 }
 
 /// Taste problems in a valid timeline: it renders, but reads badly. `--check`
@@ -986,7 +1251,8 @@ fn resolve_clip(
                     ));
                     return None;
                 };
-                (ClipInput::Image { path: file }, length)
+                let size = probe(&file).ok().and_then(|info| info.size);
+                (ClipInput::Image { path: file, size }, length)
             } else {
                 let info = match probe(&file) {
                     Ok(info) => info,
@@ -1172,6 +1438,7 @@ fn resolve_clip(
     }
     Some(Clip {
         id: None,
+        frame: None,
         input,
         length,
         fit,
@@ -1834,6 +2101,53 @@ mod tests {
     }
 
     #[test]
+    fn frames_apply_to_footage_only_and_validate_every_field() {
+        let t = resolve_str(
+            r##"{"frame": "window", "background": {"gradient": ["#000000", "#ffffff"]},
+                 "clips": [{"color": "#000000", "length": 1}]}"##,
+        )
+        .unwrap();
+        assert_eq!(t.clips[0].frame, None);
+        assert!(matches!(t.backdrop, Some(Backdrop::Gradient { angle, .. }) if angle == 135.0));
+        let none = r##"{"frame": {"radius": 0}, "clips": [{"color": "#000000", "length": 1, "frame": "none"}]}"##;
+        assert!(resolve_str(none).is_ok());
+
+        assert_eq!(
+            codes(
+                r##"{"frame": {"padding": 0.5, "radius": 300, "titlebar": "win",
+                               "shadow": {"opacity": 2}, "border": "red"},
+                     "clips": [{"color": "#000000", "length": 1, "frame": "box"}]}"##
+            ),
+            [
+                "invalid_frame",
+                "invalid_frame",
+                "invalid_frame",
+                "invalid_frame",
+                "invalid_color",
+                "invalid_frame"
+            ]
+        );
+        assert_eq!(
+            codes(
+                r##"{"background": {"gradient": ["#000000"]}, "clips": [{"color": "#000000", "length": 1}]}"##
+            ),
+            ["invalid_background"]
+        );
+        assert_eq!(
+            codes(
+                r##"{"background": {"aurora": ["#000000", "#ffffff"], "angle": 90}, "clips": [{"color": "#000000", "length": 1}]}"##
+            ),
+            ["invalid_background"]
+        );
+        assert_eq!(
+            codes(
+                r##"{"background": {"image": "nope.png", "aurora": ["#000000", "#ffffff"]}, "clips": [{"color": "#000000", "length": 1}]}"##
+            ),
+            ["invalid_background"]
+        );
+    }
+
+    #[test]
     fn windows_default_to_the_end_of_the_video_and_are_clamped_to_it() {
         let t = resolve_str(
             r##"{"clips":[{"color":"#000000","length":"4s"}],
@@ -2118,6 +2432,7 @@ mod tests {
             "size",
             "fps",
             "background",
+            "frame",
             "font",
             "clips",
             "text",
