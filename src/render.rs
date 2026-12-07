@@ -132,7 +132,12 @@ fn check_report(resolved: &Result<Timeline, Vec<Issue>>) -> serde_json::Value {
             "duration": format!("{}s", ffmpeg::format_seconds(t.duration())),
             "size": format!("{}x{}", t.width, t.height),
             "fps": t.fps,
-            "clips": t.clips.iter().map(|c| serde_json::json!({
+            "clips": t.clips.iter().zip(t.spans()).map(|(c, (start, end, from, to))| serde_json::json!({
+                "id": c.id,
+                "start": format!("{}s", ffmpeg::format_seconds(start)),
+                "end": format!("{}s", ffmpeg::format_seconds(end)),
+                "visible_from": format!("{}s", ffmpeg::format_seconds(from)),
+                "visible_to": format!("{}s", ffmpeg::format_seconds(to)),
                 "length": format!("{}s", ffmpeg::format_seconds(c.length)),
                 "zoom": if c.auto_zoom { serde_json::json!("auto") } else { serde_json::json!(c.zoom.len()) },
             })).collect::<Vec<_>>(),

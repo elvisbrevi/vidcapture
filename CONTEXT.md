@@ -61,7 +61,7 @@ The colored band drawn behind a label's text so the text stays readable over the
 _Avoid_: box, banner, highlight, fill
 
 **Timeline**:
-The JSON document `vidcapture render` reads: an ordered list of clips plus text, bars, audio layers, and effects placed in time. One `vidcapture render` invocation renders one timeline to one MP4. Times on text, bars, effects, and audio layers are measured from the start of the rendered video; a clip's `from`/`to` pick the part of its source it plays.
+The JSON document `vidcapture render` reads: an ordered list of clips plus text, bars, audio layers, and effects placed in time. One `vidcapture render` invocation renders one timeline to one MP4. Times on text, bars, effects, and audio layers are measured from the start of the rendered video, or from a clip's start or end when the clip has an `id` (`chat.start+0.3`); a clip's `from`/`to` pick the part of its source it plays.
 _Avoid_: project, composition, EDL, script
 
 **Clip**:

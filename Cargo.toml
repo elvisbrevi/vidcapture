@@ -1,6 +1,6 @@
 [package]
 name = "vidcapture"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 description = "Cross-platform CLI to record screen and audio, cut videos precisely, add timed labels, and render trailers from a JSON timeline, with ffmpeg."
 license = "MIT"

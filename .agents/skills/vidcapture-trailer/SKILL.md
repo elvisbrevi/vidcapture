@@ -50,8 +50,14 @@ look at a preview, and render.
   so the video is shorter than the sum of clips. `--check` gives the total.
 - Zoom keyframes are measured from the start of *their clip*, in order, and
   each move must finish (`at` + `over`, default 0.5s) before the next starts.
-- To place text on a moment in a clip: clip's start on the timeline + (moment
-  in source − clip's `from`).
+- Tie times to clips instead of adding them up: give each clip an `id` and
+  write `"from": "chat.start+0.3"`, `"to": "chat.end"`, `"at": "style.start-0.2"`
+  (a `whoosh` just before the cut), or `"end-1s"`. A clip's `start`/`end` sit
+  in the middle of its transitions, where the cut is seen, so a text ending on
+  `chat.end` and one starting on `style.start` meet without overlapping.
+  `--check` prints every clip's `start`, `end`, `visible_from`, `visible_to`.
+- A moment in a clip's source plays at that clip's `visible_from` (from
+  `--check`) + (moment − clip's `from`) / `speed`.
 
 ## Style recipes
 
