@@ -1,3 +1,4 @@
+mod beats;
 mod capture;
 mod cli;
 mod compose;
@@ -35,6 +36,7 @@ fn main() {
         Command::Label(label_args) => ("label", label::run(label_args).map(|p| vec![p])),
         Command::Render(render_args) => ("render", render::run(render_args)),
         Command::Zoom(zoom_args) => ("zoom", render::run_zoom(zoom_args).map(|_| vec![])),
+        Command::Beats(beats_args) => ("beats", beats::run(beats_args).map(|_| vec![])),
         Command::Help => {
             terminal::print_help();
             return;

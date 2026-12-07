@@ -273,7 +273,7 @@ pub fn run_zoom(args: ZoomArgs) -> anyhow::Result<()> {
         .and_then(|json| serde_json::from_str::<crate::input_log::InputLog>(&json).ok())
         .map(|log| {
             zoom::plan(
-                &zoom::pointer_samples(&log, range.start.as_secs_f64(), length, 1.0),
+                &zoom::pointer_samples(&log, range.start.as_secs_f64(), length, &[(0.0, 1.0)]),
                 length,
             )
         });
@@ -284,7 +284,7 @@ pub fn run_zoom(args: ZoomArgs) -> anyhow::Result<()> {
                 &args.source,
                 range.start,
                 range.length,
-                1.0,
+                &[(0.0, 1.0)],
                 false,
                 args.verbose,
             )?
@@ -296,6 +296,156 @@ pub fn run_zoom(args: ZoomArgs) -> anyhow::Result<()> {
         serde_json::to_string_pretty(&zoom::keys_to_json(&keys)).expect("keys are JSON")
     );
     Ok(())
+}
+
+/// Width of the frames `--check` samples: plenty to judge brightness.
+const SAMPLE_WIDTH: u32 = 192;
+/// Samples a second, so a sampled frame is at most 50 ms from its time.
+const SAMPLE_RATE: f64 = 10.0;
+
+/// Warnings that need the picture, from one ffmpeg pass over the timeline
+/// without its text: a text with no backing on footage close to its own
+/// brightness, and a first frame of one flat color.
+fn picture_warnings(t: &Timeline) -> Vec<Issue> {
+    let (w, h) = (t.width as f64, t.height as f64);
+    let (sw, sh) = (
+        SAMPLE_WIDTH,
+        ((SAMPLE_WIDTH as f64 * h / w / 2.0).round() as u32 * 2).max(2),
+    );
+    let texts: Vec<(usize, &timeline::Text)> = t
+        .texts
+        .iter()
+        .enumerate()
+        .filter(|(_, x)| !compose::text_backed(x))
+        .collect();
+    let last = texts
+        .iter()
+        .map(|(_, x)| (x.start + x.length / 2).as_secs_f64())
+        .fold(0.0, f64::max);
+    let length = format!("{:.3}", last + 1.0 / SAMPLE_RATE);
+    let mut cmd = compose::render_graph(t, None, Quality::Preview);
+    cmd.args([
+        "-map",
+        "[vout]",
+        "-r",
+        &SAMPLE_RATE.to_string(),
+        "-s",
+        &format!("{sw}x{sh}"),
+    ])
+    .args([
+        "-pix_fmt", "gray", "-t", &length, "-f", "rawvideo", "pipe:1",
+    ])
+    .args(["-map", "[aout]", "-t", &length, "-f", "null", "-"]);
+    let frame_size = (sw * sh) as usize;
+    let frames = match cmd.output() {
+        Ok(out) if out.status.success() && out.stdout.len() >= frame_size => out.stdout,
+        Ok(out) => {
+            return vec![Issue::new(
+                "picture_not_checked",
+                "clips",
+                format!(
+                    "ffmpeg could not draw the timeline to check contrast and the first frame: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                        .trim()
+                        .lines()
+                        .last()
+                        .unwrap_or("")
+                ),
+                "Run the render with --verbose to see the whole ffmpeg error.",
+            )];
+        }
+        Err(e) => {
+            return vec![Issue::new(
+                "picture_not_checked",
+                "clips",
+                format!("Could not start ffmpeg to check the picture: {e}"),
+                "Install ffmpeg; `vidcapture help` shows how.",
+            )];
+        }
+    };
+    // Luma of one sampled frame as 0..1, from video-range bytes.
+    let frame = |at: f64| {
+        let k = ((at * SAMPLE_RATE).round() as usize).min(frames.len() / frame_size - 1);
+        frames[k * frame_size..(k + 1) * frame_size]
+            .iter()
+            .map(|&y| ((y as f64 - 16.0) / 219.0).clamp(0.0, 1.0))
+            .collect::<Vec<f64>>()
+    };
+    let mut found = vec![];
+
+    let first = frame(0.0);
+    let mean = first.iter().sum::<f64>() / first.len() as f64;
+    let spread =
+        (first.iter().map(|y| (y - mean).powi(2)).sum::<f64>() / first.len() as f64).sqrt();
+    let titled = t
+        .texts
+        .iter()
+        .any(|x| x.start.is_zero() && x.animate == timeline::Animate::None);
+    if spread < FLAT_SPREAD && !titled && !matches!(t.clips[0].input, ClipInput::Color { .. }) {
+        found.push(Issue::new(
+            "flat_first_frame",
+            "clips[0]",
+            "The first frame is one flat color; feeds such as X use it as the thumbnail.",
+            "Start on footage with something in it, or a text at 0s with \"animate\": \"none\".",
+        ));
+    }
+
+    for (i, text) in texts {
+        let at = (text.start + text.length / 2).as_secs_f64();
+        let ([x0, y0, x1, y1], _) = compose::text_box(text, t);
+        let (cx0, cy0) = (
+            (x0 / w * sw as f64).max(0.0) as usize,
+            (y0 / h * sh as f64).max(0.0) as usize,
+        );
+        let cx1 = ((x1 / w * sw as f64).ceil() as usize).clamp(cx0 + 1, sw as usize);
+        let cy1 = ((y1 / h * sh as f64).ceil() as usize).clamp(cy0 + 1, sh as usize);
+        if cx0 >= sw as usize || cy0 >= sh as usize {
+            continue;
+        }
+        let pixels = frame(at);
+        let under: Vec<f64> = (cy0..cy1)
+            .flat_map(|y| (cx0..cx1).map(move |x| (x, y)))
+            .map(|(x, y)| pixels[y * sw as usize + x])
+            .collect();
+        let behind = luminance(under.iter().sum::<f64>() / under.len() as f64);
+        let c = text.color.unwrap_or(timeline::AssColor {
+            r: 255,
+            g: 255,
+            b: 255,
+            alpha: 0,
+        });
+        let own = 0.2126 * luminance(c.r as f64 / 255.0)
+            + 0.7152 * luminance(c.g as f64 / 255.0)
+            + 0.0722 * luminance(c.b as f64 / 255.0);
+        let ratio = (own.max(behind) + 0.05) / (own.min(behind) + 0.05);
+        if ratio < MIN_CONTRAST {
+            found.push(Issue::new(
+                "low_contrast",
+                format!("text[{i}]"),
+                format!(
+                    "At {}s the text is about {:.1}:1 against the picture behind it.",
+                    ffmpeg::format_seconds(Duration::from_secs_f64(at)),
+                    ratio
+                ),
+                "Give it a stroke or a shadow, a boxed preset, or a color that stands out: aim for 3:1 or more.",
+            ));
+        }
+    }
+    found
+}
+
+/// Below this spread of luma (0..1) a frame reads as one flat color.
+const FLAT_SPREAD: f64 = 0.02;
+/// The contrast ratio large text needs to read (WCAG).
+const MIN_CONTRAST: f64 = 3.0;
+
+/// sRGB 0..1 to linear light.
+fn luminance(v: f64) -> f64 {
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
 }
 
 /// The `--check` report: what will be rendered, or every problem found.
@@ -324,7 +474,16 @@ fn check_report(resolved: &Result<Timeline, Vec<Issue>>) -> serde_json::Value {
             "bars": t.bars.len(),
             "audio": t.audio.len(),
             "effects": t.effects.len(),
-            "warnings": timeline::warnings(t).iter().map(Issue::to_json).collect::<Vec<_>>(),
+            "snapped": t.snapped.iter().map(|(path, from, to)| serde_json::json!({
+                "path": path,
+                "from": format!("{}s", ffmpeg::format_seconds(*from)),
+                "to": format!("{}s", ffmpeg::format_seconds(*to)),
+            })).collect::<Vec<_>>(),
+            "warnings": timeline::warnings(t)
+                .into_iter()
+                .chain(picture_warnings(t))
+                .map(|w| w.to_json())
+                .collect::<Vec<_>>(),
         }),
         Err(issues) => serde_json::json!({
             "ok": false,
@@ -351,7 +510,7 @@ fn resolve_auto_zoom(timeline: &mut Timeline, verbose: bool) -> anyhow::Result<(
                         &p.log,
                         start.as_secs_f64() - p.offset,
                         clip.length.as_secs_f64(),
-                        clip.speed,
+                        &clip.speed,
                     );
                     zoom::plan(&samples, clip.length.as_secs_f64())
                 });
@@ -361,7 +520,7 @@ fn resolve_auto_zoom(timeline: &mut Timeline, verbose: bool) -> anyhow::Result<(
                         path,
                         *start,
                         clip.length,
-                        clip.speed,
+                        &clip.speed,
                         clip.zoom_fallback,
                         verbose,
                     )?,
@@ -407,19 +566,24 @@ fn resolve_auto_zoom(timeline: &mut Timeline, verbose: bool) -> anyhow::Result<(
 }
 
 /// Keyframes for `length` of rendered clip, which plays the source from
-/// `start` at `speed`: activity is read on the source's clock and planned on
+/// `start` at its `speed` steps: activity is read on the source's clock and planned on
 /// the clip's, so moves keep their normal pace.
 fn follow_activity(
     source: &Path,
     start: Duration,
     length: Duration,
-    speed: f64,
+    speed: &[(f64, f64)],
     fallback: bool,
     verbose: bool,
 ) -> anyhow::Result<(Vec<timeline::ZoomKey>, bool)> {
     let raw = temp_path("gray");
     let ran = run_ffmpeg(
-        zoom::build_activity_command(source, start, length.mul_f64(speed), &raw),
+        zoom::build_activity_command(
+            source,
+            start,
+            Duration::from_secs_f64(timeline::source_time(speed, length.as_secs_f64())),
+            &raw,
+        ),
         &raw,
         verbose,
     );
@@ -427,7 +591,7 @@ fn follow_activity(
     let _ = std::fs::remove_file(&raw);
     let samples: Vec<_> = zoom::read_activity(&bytes?)
         .into_iter()
-        .map(|(t, area)| (t / speed, area))
+        .map(|(t, area)| (timeline::output_time(speed, t), area))
         .collect();
     Ok(zoom::keys_or_drift(
         &samples,

@@ -111,6 +111,42 @@ reading frames or levels back, not by reading the filter docs.
   audio. One `atempo` takes 0.5 to 100, hence the 0.5–8 range.
 - Auto-zoom analyses the source range, so its keyframe times are divided by
   the speed to land on the clip's clock.
+- `Clip.speed` is a list of `(source seconds, rate)` steps; map times with
+  `timeline::output_time`/`source_time`, never `* speed`. One step keeps the
+  old `setpts`/`atempo` graph. A ramp is one `setpts='(if(lt((T-STARTT),a),…))/TB'`
+  on the picture (piecewise, quoted for the commas), and on the sound an
+  `asplit` into one `atrim` + `asetpts` + `atempo` per step, `concat`ed
+  back: `atempo` cannot follow a changing rate, so steps are constant.
+
+## Sounds, beats and snapping
+
+- Every built-in sound is an `aevalsrc`/`anoisesrc` expression in
+  `sfx_source`; `beat` reads its period from the layer's `beats` grid and has
+  no natural length (plays to the end).
+- `sfx` on a text or effect becomes an ordinary `AudioLayer` in `resolve`
+  (appended after the timeline's own `audio`; `--check` paths are
+  `text[i].sfx.at`). Typing lasts `typing_step × letters`, shared with the
+  typewriter in `compose.rs`.
+- `vidcapture beats` reads mono f32 PCM at 11025 Hz from ffmpeg, takes the
+  rise in log energy per 128 samples, and scores every 0.1 bpm from 70 to
+  180 and every phase by the mean onset on its grid, weighted toward 120 bpm
+  so half and double tempo do not win ties.
+- `snap_to_beats` runs after the timeline resolves, on absolute times:
+  each cut moves by changing the clip before it, and everything after the
+  cut moves with it (so relative times stay relative), then starts snap.
+
+## Picture checks
+
+- `--check`'s `low_contrast` and `flat_first_frame` come from one ffmpeg run
+  of `render_graph` without the ASS, mapped to `-r 10 -s 192xH -pix_fmt gray`
+  rawvideo on stdout (and `[aout]` to `-f null`, as an unmapped labeled
+  output is an error), cut at the last sampled time. Gray is video range:
+  (Y − 16) / 219. Contrast is the WCAG ratio, skipped for texts with a box,
+  stroke or shadow.
+- `outside_safe_zone` and `text_on_bar` need no picture: `compose::text_box`
+  places the text as `text_events` does (`text_shift`), measuring its width
+  with a `fonts` file or guessing 0.55 sizes per letter. The safe zone
+  checks the sides only when measured; contrast samples the guessed box too.
 
 ## Bars and transitions
 

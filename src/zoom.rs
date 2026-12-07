@@ -208,7 +208,7 @@ pub fn pointer_samples(
     log: &InputLog,
     begin: f64,
     clip_length: f64,
-    speed: f64,
+    speed: &[(f64, f64)],
 ) -> Vec<(f64, Option<Area>)> {
     let fraction = |x: f64, y: f64| (x / log.screen[0].max(1.0), y / log.screen[1].max(1.0));
     let area = |(x, y): (f64, f64)| {
@@ -245,7 +245,7 @@ pub fn pointer_samples(
     events
         .into_iter()
         .filter(|&(_, at)| on_screen(at))
-        .map(|(t, at)| ((t - begin) / speed, area(at)))
+        .map(|(t, at)| (crate::timeline::output_time(speed, t - begin), area(at)))
         .filter(|(t, _)| (0.0..clip_length).contains(t))
         .collect()
 }
@@ -369,7 +369,7 @@ mod tests {
             keys: vec![1.0, 2.5],
         };
         // The clip starts 0.5s into the log and plays at double speed.
-        let samples = pointer_samples(&log, 0.5, 5.0, 2.0);
+        let samples = pointer_samples(&log, 0.5, 5.0, &[(0.0, 2.0)]);
         let at =
             |s: &(f64, Option<Area>)| (s.0, s.1.map(|a| ((a.0 + a.2) / 2.0, (a.1 + a.3) / 2.0)));
         assert_eq!(at(&samples[0]), (0.25, Some((0.1, 0.2))));

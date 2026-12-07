@@ -14,7 +14,7 @@ use crate::ffmpeg::{escape_filter_value, format_seconds};
 use crate::timeline::{
     Animate, AssColor, AudioInput, AudioLayer, Backdrop, Bar, BarAnimate, BarPosition, Clip,
     ClipInput, Cursor, Ease, EffectKind, Exit, Fit, Frame, Grade, Preset, Sfx, Text, TextShadow,
-    Timeline, Titlebar, ZoomKey,
+    Timeline, Titlebar, ZoomKey, source_time,
 };
 
 /// Where the caller copies the timeline's `fonts` for the ASS document at
@@ -45,6 +45,26 @@ pub fn build_render_command(
     output: &Path,
     quality: Quality,
 ) -> Command {
+    let mut cmd = render_graph(timeline, ass_path, quality);
+    cmd.args(["-map", "[vout]", "-map", "[aout]"]);
+
+    let (preset, crf) = match quality {
+        Quality::Final => ("veryfast", "20"),
+        Quality::Preview => ("ultrafast", "30"),
+    };
+    cmd.args([
+        "-c:v", "libx264", "-preset", preset, "-crf", crf, "-pix_fmt", "yuv420p",
+    ]);
+    cmd.args(["-c:a", "aac", "-b:a", "192k"]);
+    cmd.args(["-t", &format_seconds(timeline.duration())]);
+    cmd.args(["-movflags", "+faststart"]);
+    cmd.arg(output);
+    cmd
+}
+
+/// ffmpeg with every input and the `-filter_complex` graph that ends in
+/// `[vout]` and `[aout]`, for the caller to map to its outputs.
+pub fn render_graph(timeline: &Timeline, ass_path: Option<&Path>, quality: Quality) -> Command {
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-y", "-hide_banner"]);
 
@@ -54,7 +74,10 @@ pub fn build_render_command(
         let length = format_seconds(clip.length);
         match &clip.input {
             ClipInput::Video { path, start, .. } => {
-                let range = format_seconds(clip.length.mul_f64(clip.speed));
+                let range = format_seconds(Duration::from_secs_f64(source_time(
+                    &clip.speed,
+                    clip.length.as_secs_f64(),
+                )));
                 cmd.args(["-ss", &format_seconds(*start), "-t", &range])
                     .arg("-i")
                     .arg(path);
@@ -132,19 +155,6 @@ pub fn build_render_command(
         quality,
     );
     cmd.arg("-filter_complex").arg(graph);
-    cmd.args(["-map", "[vout]", "-map", "[aout]"]);
-
-    let (preset, crf) = match quality {
-        Quality::Final => ("veryfast", "20"),
-        Quality::Preview => ("ultrafast", "30"),
-    };
-    cmd.args([
-        "-c:v", "libx264", "-preset", preset, "-crf", crf, "-pix_fmt", "yuv420p",
-    ]);
-    cmd.args(["-c:a", "aac", "-b:a", "192k"]);
-    cmd.args(["-t", &format_seconds(timeline.duration())]);
-    cmd.args(["-movflags", "+faststart"]);
-    cmd.arg(output);
     cmd
 }
 
@@ -366,12 +376,28 @@ fn framed(
     parts.push(format!("[{under}][wa{i}]overlay={}:{}[f{i}]", win.x, win.y));
 }
 
-/// `setpts` that plays a clip at `speed`; nothing at normal speed.
-fn video_speed(speed: f64) -> String {
-    if speed == 1.0 {
-        String::new()
-    } else {
-        format!("setpts=(PTS-STARTPTS)/{},", speed)
+/// `setpts` that plays a clip at its speed steps; nothing at normal speed.
+fn video_speed(speed: &[(f64, f64)]) -> String {
+    match speed {
+        [(_, rate)] if *rate == 1.0 => String::new(),
+        [(_, rate)] => format!("setpts=(PTS-STARTPTS)/{},", rate),
+        _ => {
+            // Each step starts where the steps before it end, on the clip's clock.
+            let t = "(T-STARTT)";
+            let (mut expr, mut out) = (String::new(), 0.0);
+            for (k, &(at, rate)) in speed.iter().enumerate() {
+                let piece = format!("{}+({t}-{})/{rate}", round3(out), round3(at));
+                match speed.get(k + 1) {
+                    Some(&(end, _)) => {
+                        write!(expr, "if(lt({t},{}),{piece},", round3(end)).unwrap();
+                        out += (end - at) / rate;
+                    }
+                    None => expr.push_str(&piece),
+                }
+            }
+            expr.push_str(&")".repeat(speed.len() - 1));
+            format!("setpts='({expr})/TB',")
+        }
     }
 }
 
@@ -388,12 +414,36 @@ fn source_filters(clip: &Clip) -> String {
                 escape_filter_value(&ass.to_string_lossy())
             )
         });
-    cursor + &video_speed(clip.speed)
+    cursor + &video_speed(&clip.speed)
 }
 
-/// `atempo` that keeps a clip's sound in step with [`video_speed`], chained
-/// in steps of at most 2: ffmpeg before 4.3 caps one `atempo` there.
-fn audio_speed(mut speed: f64) -> String {
+/// A clip's sound from input `k`, kept in step with [`video_speed`]: one
+/// `atempo` chain, or the source split at each speed step, each part
+/// retimed, and joined again.
+fn audio_speed(parts: &mut Vec<String>, i: usize, k: usize, speed: &[(f64, f64)]) -> String {
+    if let [(_, rate)] = speed {
+        return format!("[{k}:a]{}", atempo(*rate));
+    }
+    let labels: String = (0..speed.len()).map(|j| format!("[as{i}_{j}]")).collect();
+    parts.push(format!("[{k}:a]asplit={}{labels}", speed.len()));
+    for (j, &(at, rate)) in speed.iter().enumerate() {
+        let end = speed
+            .get(j + 1)
+            .map_or(String::new(), |s| format!(":end={}", round3(s.0)));
+        parts.push(format!(
+            "[as{i}_{j}]atrim=start={}{end},asetpts=PTS-STARTPTS,{}{AUDIO_FORMAT}[at{i}_{j}]",
+            round3(at),
+            atempo(rate)
+        ));
+    }
+    let joined: String = (0..speed.len()).map(|j| format!("[at{i}_{j}]")).collect();
+    parts.push(format!("{joined}concat=n={}:v=0:a=1[ar{i}]", speed.len()));
+    format!("[ar{i}]")
+}
+
+/// `atempo` chained in steps of at most 2: ffmpeg before 4.3 caps one
+/// `atempo` there.
+fn atempo(mut speed: f64) -> String {
     let mut chain = String::new();
     while speed > 2.0 {
         chain.push_str("atempo=2,");
@@ -525,13 +575,8 @@ pub fn build_render_filter(
                 },
                 Some(k),
             ) => {
-                format!(
-                    "[{}:a]{}{},volume={},apad",
-                    k,
-                    audio_speed(clip.speed),
-                    AUDIO_FORMAT,
-                    clip.volume
-                )
+                let source = audio_speed(&mut parts, i, k, &clip.speed);
+                format!("{source}{AUDIO_FORMAT},volume={},apad", clip.volume)
             }
             _ => format!("anullsrc=r=48000:cl=stereo,{}", AUDIO_FORMAT),
         };
@@ -897,7 +942,10 @@ fn audio_layer(
     let len = layer.length.as_secs_f64();
     let source = match (&layer.input, input) {
         (AudioInput::File { .. }, Some(k)) => format!("[{}:a]{}", k, AUDIO_FORMAT),
-        (AudioInput::Sfx(sfx), _) => format!("{},{}", sfx_source(*sfx, len), AUDIO_FORMAT),
+        (AudioInput::Sfx(sfx), _) => {
+            let period = layer.beats.map_or(0.5, |b| b.1);
+            format!("{},{}", sfx_source(*sfx, len, period), AUDIO_FORMAT)
+        }
         (AudioInput::File { .. }, None) => unreachable!("file layers always have an input"),
     };
     let mut chain = format!(
@@ -934,8 +982,30 @@ fn audio_layer(
 }
 
 /// A built-in sound effect, synthesised so no audio files ship with the tool.
-pub fn sfx_source(sfx: Sfx, len: f64) -> String {
+/// `period` is the seconds between beats of `beat`.
+pub fn sfx_source(sfx: Sfx, len: f64, period: f64) -> String {
     match sfx {
+        Sfx::SwooshReverse => format!(
+            "anoisesrc=d={len:.3}:c=pink:r=48000:a=1,highpass=f=400,lowpass=f=6000,volume=3,afade=t=in:d={:.3}:curve=exp,afade=t=out:st={:.3}:d={:.3}",
+            len * 0.85,
+            len * 0.85,
+            len * 0.15
+        ),
+        Sfx::Glitch => format!(
+            "aevalsrc=exprs='0.4*sgn(sin(2*PI*(300+900*mod(floor(t*30),3))*t))*lt(mod(t,0.05),0.035)':s=48000:d={len:.3}"
+        ),
+        Sfx::Pop => format!(
+            "aevalsrc=exprs='0.8*sin(2*PI*(300+900*exp(-40*t))*t)*exp(-25*t)':s=48000:d={len:.3}"
+        ),
+        // Key clicks about 12 a second, some louder than others.
+        Sfx::Typing => format!(
+            "aevalsrc=exprs='0.7*(random(0)*2-1)*exp(-400*mod(t,0.085))*(0.5+0.5*pow(sin(7*t),2))':s=48000:d={len:.3},highpass=f=1500"
+        ),
+        // Kick on every beat, hi-hat between.
+        Sfx::Beat => format!(
+            "aevalsrc=exprs='0.9*sin(2*PI*(45+90*exp(-25*mod(t,{period:.4})))*mod(t,{period:.4}))*exp(-12*mod(t,{period:.4}))+0.12*(random(0)*2-1)*exp(-50*mod(t+{:.4},{period:.4}))':s=48000:d={len:.3}",
+            period / 2.0
+        ),
         Sfx::Whoosh => format!(
             "anoisesrc=d={len:.3}:c=pink:r=48000:a=1,highpass=f=400,lowpass=f=6000,volume=3,afade=t=in:d={:.3}:curve=exp,afade=t=out:st={:.3}:d={:.3}",
             len * 0.6,
@@ -948,7 +1018,7 @@ pub fn sfx_source(sfx: Sfx, len: f64) -> String {
         Sfx::Boom => format!(
             "aevalsrc=exprs='0.9*sin(2*PI*(38+30*exp(-3*t))*t)*exp(-1.8*t)':s=48000:d={len:.3}"
         ),
-        Sfx::Riser => format!(
+        Sfx::Riser | Sfx::RiseShort => format!(
             "aevalsrc=exprs='(0.5*sin(2*PI*(150*t+500*t*t/{len:.3}))+0.25*(random(0)*2-1))*pow(t/{len:.3},2)':s=48000:d={len:.3}"
         ),
         Sfx::Click => {
@@ -1173,7 +1243,7 @@ pub fn build_cursor_ass(clip: &Clip) -> Option<String> {
     let moves: Vec<_> = log.moves.iter().map(place).collect();
     let clicks: Vec<_> = log.clicks.iter().map(place).collect();
     let first = moves.first()?;
-    let span = clip.length.as_secs_f64() * clip.speed;
+    let span = source_time(&clip.speed, clip.length.as_secs_f64());
     let n = (span * CURSOR_RATE).ceil() as usize;
 
     // Where the pointer was at each sample, held from the last move, and
@@ -1480,6 +1550,76 @@ enum Kind<'a> {
     },
 }
 
+/// How far a text moves from its anchor: its `offset`, out of the bars on
+/// its edge, or into the middle of its bar for `bar-top`/`bar-bottom`.
+fn text_shift(text: &Text, t: &Timeline, s: &Style, align: u8) -> (f64, f64) {
+    let (w, h) = (t.width as f64, t.height as f64);
+    let dx = text.offset.0 * w;
+    let mut dy = text.offset.1 * h + bar_shift(text, align, s.margin_y * h, &t.bars, h);
+    // `bar-top`/`bar-bottom`: centered in the tallest such bar it is in.
+    if let Some(edge) = text.bar {
+        let bar = t
+            .bars
+            .iter()
+            .filter(|b| {
+                b.position == edge
+                    && b.start <= text.start
+                    && text.start + text.length <= b.start + b.length
+            })
+            .map(|b| b.height as f64)
+            .fold(0.0, f64::max);
+        dy += match edge {
+            BarPosition::Top => bar / 2.0 - h / 2.0,
+            _ => h / 2.0 - bar / 2.0,
+        };
+    }
+    (dx, dy)
+}
+
+/// The area a text covers in pixels, `[left, top, right, bottom]`, and
+/// whether its width was measured in a `fonts` file rather than guessed.
+/// shortcut: lines are 1.2 sizes apart unless `line_height` says, and an
+/// unmeasured letter is 0.55 sizes wide, as in most fonts; read the font's
+/// line gap and the installed font's widths if a warning misfires.
+pub fn text_box(text: &Text, t: &Timeline) -> ([f64; 4], bool) {
+    let (w, h) = (t.width as f64, t.height as f64);
+    let s = style(text.preset);
+    let align = text.align.unwrap_or(s.align);
+    let size = text.size.map_or(s.size * h, f64::from);
+    let (dx, dy) = text_shift(text, t, &s, align);
+    let (ax, ay) = anchor(&s, align, w, h);
+    let (ax, ay) = (ax + dx, ay + dy);
+    let highlight = text.highlight.is_some() || text.marker.is_some();
+    let lines: Vec<String> = segments(&text.text, highlight)
+        .split(|c| c.0 == '\n')
+        .map(|l| l.iter().map(|c| c.0).collect())
+        .collect();
+    let block = lines.len() as f64 * text.line_height.unwrap_or(1.2) * size;
+    let top = match (align - 1) / 3 {
+        0 => ay - block,
+        1 => ay - block / 2.0,
+        _ => ay,
+    };
+    let weight = text.weight.unwrap_or(if s.bold { 700 } else { 400 });
+    let face = crate::font::face(&t.faces, text.font.as_deref().unwrap_or(&t.font), weight);
+    let spacing = text.letter_spacing.map_or(s.spacing * h, |ls| ls * size);
+    let width = lines
+        .iter()
+        .map(|l| match face {
+            Some(f) => f.width(l, size, spacing),
+            None => l.chars().count() as f64 * (0.55 * size + spacing),
+        })
+        .fold(0.0, f64::max);
+    let left = ax - ((align - 1) % 3) as f64 / 2.0 * width;
+    ([left, top, left + width, top + block], face.is_some())
+}
+
+/// Whether a text gets its own backing that keeps it readable on any
+/// footage: its preset's box, or an outline or shadow it was given.
+pub fn text_backed(text: &Text) -> bool {
+    style(text.preset).boxed || text.stroke.is_some() || text.shadow.is_some()
+}
+
 /// Where libass anchors a text of `align` with the style's margins.
 fn anchor(s: &Style, align: u8, w: f64, h: f64) -> (f64, f64) {
     let x = match align % 3 {
@@ -1532,25 +1672,7 @@ fn text_events(text: &Text, t: &Timeline) -> Vec<(Duration, Duration, u8, String
     };
     let align = text.align.unwrap_or(s.align);
     let size = text.size.map_or(s.size * h, f64::from);
-    let dx = text.offset.0 * w;
-    let mut dy = text.offset.1 * h + bar_shift(text, align, s.margin_y * h, &t.bars, h);
-    // `bar-top`/`bar-bottom`: centered in the tallest such bar it is in.
-    if let Some(edge) = text.bar {
-        let bar = t
-            .bars
-            .iter()
-            .filter(|b| {
-                b.position == edge
-                    && b.start <= text.start
-                    && text.start + text.length <= b.start + b.length
-            })
-            .map(|b| b.height as f64)
-            .fold(0.0, f64::max);
-        dy += match edge {
-            BarPosition::Top => bar / 2.0 - h / 2.0,
-            _ => h / 2.0 - bar / 2.0,
-        };
-    }
+    let (dx, dy) = text_shift(text, t, &s, align);
     let chars = segments(
         &text.text,
         text.highlight.is_some() || text.marker.is_some(),
@@ -1912,8 +2034,7 @@ fn line_events(
     let end = text.start + text.length - Duration::from_millis(exit_ms);
     let mut events: Vec<(Duration, Duration, String)> = match animate {
         Animate::Typewriter => {
-            let step =
-                Duration::from_millis((len_ms * 6 / 10 / chars.len().max(1) as u64).clamp(1, 60));
+            let step = crate::timeline::typing_step(text.length, chars.len());
             (1..=chars.len())
                 .map(|n| {
                     let from = text.start + step * (n as u32 - 1);
@@ -2299,12 +2420,47 @@ mod tests {
 
     #[test]
     fn speed_retimes_picture_and_sound_together() {
-        assert_eq!(video_speed(1.0), "");
-        assert_eq!(video_speed(3.0), "setpts=(PTS-STARTPTS)/3,");
-        assert_eq!(audio_speed(1.0), "");
-        assert_eq!(audio_speed(0.5), "atempo=0.5,");
-        assert_eq!(audio_speed(6.0), "atempo=2,atempo=2,atempo=1.5,");
-        assert_eq!(audio_speed(4.0), "atempo=2,atempo=2,");
+        assert_eq!(video_speed(&[(0.0, 1.0)]), "");
+        assert_eq!(video_speed(&[(0.0, 3.0)]), "setpts=(PTS-STARTPTS)/3,");
+        assert_eq!(atempo(1.0), "");
+        assert_eq!(atempo(0.5), "atempo=0.5,");
+        assert_eq!(atempo(6.0), "atempo=2,atempo=2,atempo=1.5,");
+        assert_eq!(atempo(4.0), "atempo=2,atempo=2,");
+        let mut parts = vec![];
+        assert_eq!(
+            audio_speed(&mut parts, 0, 2, &[(0.0, 3.0)]),
+            "[2:a]atempo=2,atempo=1.5,"
+        );
+        assert!(parts.is_empty());
+    }
+
+    #[test]
+    fn a_speed_ramp_retimes_each_step() {
+        // 3x for the first 1.5s of source (0.5s out), then 1x.
+        let ramp = [(0.0, 3.0), (1.5, 1.0)];
+        assert_eq!(
+            video_speed(&ramp),
+            "setpts='(if(lt((T-STARTT),1.5),0+((T-STARTT)-0)/3,0.5+((T-STARTT)-1.5)/1))/TB',"
+        );
+        let mut parts = vec![];
+        assert_eq!(audio_speed(&mut parts, 1, 0, &ramp), "[ar1]");
+        assert_eq!(parts[0], "[0:a]asplit=2[as1_0][as1_1]");
+        assert!(
+            parts[1].starts_with(
+                "[as1_0]atrim=start=0:end=1.5,asetpts=PTS-STARTPTS,atempo=2,atempo=1.5,"
+            ),
+            "{}",
+            parts[1]
+        );
+        assert!(
+            parts[2].starts_with("[as1_1]atrim=start=1.5,asetpts=PTS-STARTPTS,aformat"),
+            "{}",
+            parts[2]
+        );
+        assert_eq!(parts[3], "[at1_0][at1_1]concat=n=2:v=0:a=1[ar1]");
+        assert_eq!(crate::timeline::output_time(&ramp, 3.5), 2.5);
+        assert_eq!(source_time(&ramp, 2.5), 3.5);
+        assert_eq!(source_time(&ramp, 0.25), 0.75);
     }
 
     #[test]
