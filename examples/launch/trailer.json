@@ -1,0 +1,35 @@
+{
+  "size": "1920x1080",
+  "font": "DejaVu Sans",
+  "background": { "gradient": ["#0f0f14", "#2a1b3d"], "angle": 135 },
+  "frame": { "titlebar": "macos", "border": "#ffffff@0.12" },
+  "clips": [
+    { "id": "hook", "source": "demo.mp4", "from": "6.2s", "to": "9s", "volume": 0,
+      "zoom": [ { "at": "0.2s", "over": "1s", "scale": 1.2 } ] },
+    { "id": "name", "color": "#140f20", "length": "2.6s",
+      "transition": { "type": "fadeblack", "length": "400ms" } },
+    { "id": "demo", "source": "demo.mp4", "from": "1.4s", "to": "8.6s", "speed": 2, "volume": 0,
+      "zoom": [ { "at": "0.3s", "over": "0.8s", "scale": 1.7, "center": [0.38, 0.22] },
+                { "at": "2.9s", "over": "0.6s", "scale": 1, "center": [0.5, 0.5] } ],
+      "transition": { "type": "zoomin", "length": "400ms" } },
+    { "id": "cta", "color": "#140f20", "length": "3s",
+      "transition": { "type": "fade", "length": "400ms" } }
+  ],
+  "text": [
+    { "text": "Trailers from JSON", "from": "hook.start+0.3", "to": "hook.end",
+      "preset": "lower-third", "animate": "slide-left", "accent": "#7c3aed" },
+    { "text": "INTRODUCING", "from": "name.start+0.1", "to": "name.end", "preset": "kicker", "animate": "typewriter" },
+    { "text": "Product frames", "from": "name.start+0.4", "to": "name.end", "preset": "hero", "animate": "pop" },
+    { "text": "Window, shadow, gradient", "from": "demo.start+0.4", "to": "demo.end", "preset": "lower-third",
+      "animate": "slide-left", "accent": "#7c3aed" },
+    { "text": "vidcapture 0.8", "from": "cta.start+0.2", "to": "end", "preset": "title", "animate": "focus" },
+    { "text": "cargo install vidcapture", "from": "cta.start+0.5", "to": "end", "preset": "subtitle", "animate": "slide-up" }
+  ],
+  "audio": [
+    { "sfx": "riser", "at": "name.start-0.2", "length": 0.6 },
+    { "sfx": "hit", "at": "name.start+0.4" },
+    { "sfx": "whoosh", "at": "demo.start-0.35" },
+    { "sfx": "boom", "at": "cta.start+0.2" }
+  ],
+  "effects": [ { "type": "flash", "from": "cta.start+0.2", "length": 0.3 } ]
+}

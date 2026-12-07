@@ -16,6 +16,8 @@ look at a preview, and render.
    For a screen recording, run `vidcapture zoom FILE --from A --to B` on each
    range you plan to use: it prints zoom keyframes that follow the cursor and
    typing, ready to paste into that clip's `zoom` (or write `"zoom": "auto"`).
+   Its centers are for an unframed clip; under a `frame`, use `"zoom": "auto"`,
+   which maps them into the window.
    Watch the footage's key moments as frames when you cannot tell what is
    on screen: `ffmpeg -ss 12 -i FILE -frames:v 1 -update 1 frame.png`.
 2. **Plan the beats before writing JSON.** Write a short beat sheet: second by
@@ -83,6 +85,21 @@ look at a preview, and render.
    command), `boom` + a `flash` effect (0.3s) on the reveal.
 6. Music on the whole timeline with `fade_in` 1s, `fade_out` 1.5s and
    `duck: true`, so the effects and any voice cut through.
+
+**Product launch with a frame** (the Screen Studio / Linear look), 20–40s:
+- `"frame": { "titlebar": "macos", "border": "#ffffff@0.12" }` on the
+  timeline (`"plain"` for a kiosk or `--app` recording; leave it out for a
+  recording that already shows a window) and a dark `background` gradient in
+  the brand's colors: `{ "gradient": ["#0f0f14", "#2a1b3d"], "angle": 135 }`,
+  or `{ "aurora": [...] }` for a background that moves.
+- Open on the framed product at scale 1, then zoom to about 1.15–1.25 over
+  0.8s: the window fills the frame, "the camera walks up to the app". Zoom
+  further (1.6–2) toward the action, then back to 1 before the next cut.
+- Title and end cards are `color` clips (never framed), in a color taken from
+  the gradient, so cuts between them and the framed demo do not flash.
+- No letterbox `bars`: the padding already frames the shot.
+- Text sits in the padding: `kicker`/`title` with `position: "top"`, or a
+  `lower-third` over the window's bottom edge.
 
 **Product demo walkthrough**, 30–90s: no letterbox; `caption` text explaining
 each step; `"zoom": "auto"` on screen recordings; `fade` transitions; `click`
