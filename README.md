@@ -199,11 +199,13 @@ vidcapture zoom demo.mp4 --from 12s --to 20s   # auto-zoom keyframes to paste
   `kicker`, `split` (kicker + hero in one item), `stat` (number + label),
   `badge`. **Animations**: `fade`, `pop`, `slide-up`, `slide-left`,
   `typewriter`, `glitch`, `focus`, `zoom-out`, `words`, `mask-reveal`,
-  `counter`, `none`, and an independent `exit` (`fade`, `slide-down`,
+  `counter`, `chars-up`, `ticker`, `none`, and an independent `exit` (`fade`, `slide-down`,
   `slide-left`, `pop`, `blur`, `none`). Style each text with `font`,
   `weight`, `case`, `letter_spacing`, `line_height`, `stroke`, `shadow`,
   `highlight` (for `**words**`), `offset`, `position`, `color`, `accent`,
-  `size`. Load font files with the timeline's `fonts`. Texts at the top or
+  `size`. Load font files with the timeline's `fonts`; with the text's font
+  there, boxed presets take a `radius` (a pill badge) and `marker` sweeps a
+  stroke under the `**words**`. Texts at the top or
   bottom move clear of the bars by themselves.
 - **Audio**: files or built-in `sfx` at any `at`, with `volume`, `fade_in`,
   `fade_out`, `loop`. `duck: true` lowers a layer (music) whenever any other

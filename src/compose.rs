@@ -950,7 +950,7 @@ pub fn escape_ass_text(text: &str) -> String {
 pub fn build_ass(t: &Timeline) -> String {
     let (w, h) = (t.width as f64, t.height as f64);
     let mut doc = format!(
-        "[Script Info]\nScriptType: v4.00+\nPlayResX: {}\nPlayResY: {}\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\n\
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: {}\nPlayResY: {}\nWrapStyle: 0\nScaledBorderAndShadow: yes\nKerning: yes\n\n[V4+ Styles]\n\
          Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n",
         t.width, t.height
     );
@@ -1101,23 +1101,95 @@ fn bar_shift(text: &Text, align: u8, margin: f64, bars: &[Bar], h: f64) -> f64 {
     }
 }
 
+/// What one ASS event draws: the text, its blurred shadow, or a vector
+/// shape (a rounded box or a marker stroke) placed by its top-left corner.
+enum Kind<'a> {
+    Text,
+    Shadow(&'a TextShadow),
+    Shape {
+        body: String,
+        color: AssColor,
+        /// Grows from the left, like a marker stroke.
+        sweep: bool,
+    },
+}
+
+/// Where libass anchors a text of `align` with the style's margins.
+fn anchor(s: &Style, align: u8, w: f64, h: f64) -> (f64, f64) {
+    let x = match align % 3 {
+        1 => s.margin_x * w,
+        2 => w / 2.0,
+        _ => w - s.margin_x * w,
+    };
+    let y = match (align - 1) / 3 {
+        0 => h - s.margin_y * h,
+        1 => h / 2.0,
+        _ => s.margin_y * h,
+    };
+    (x, y)
+}
+
+/// A `w` by `h` rectangle with corners of radius `r`, as an ASS drawing.
+fn rounded_rect(w: f64, h: f64, r: f64) -> String {
+    let k = r * 0.448; // r - r·0.552: the Bézier handle of a quarter circle.
+    format!(
+        "m {r:.1} 0 l {:.1} 0 b {:.1} 0 {w:.1} {k:.1} {w:.1} {r:.1} l {w:.1} {:.1} b {w:.1} {:.1} {:.1} {h:.1} {:.1} {h:.1} \
+         l {r:.1} {h:.1} b {k:.1} {h:.1} 0 {:.1} 0 {:.1} l 0 {r:.1} b 0 {k:.1} {k:.1} 0 {r:.1} 0",
+        w - r,
+        w - k,
+        h - r,
+        h - k,
+        w - k,
+        w - r,
+        h - k,
+        h - r
+    )
+}
+
 /// One text item as ASS events `(start, end, layer, body)`. Most are a
 /// single event; a typewriter or counter is one event per step, an exit
 /// other than a fade is an event of its own, lines spaced by `line_height`
 /// are drawn one per event (libass has no line spacing) entering in turn,
-/// and a shadow is a
-/// blurred copy on the layer below.
+/// chars-up draws each letter as its own event, and a shadow is a blurred
+/// copy on the layer below. A rounded box and marker strokes are shapes on
+/// that lower layer, sized by measuring the text in its font file.
 fn text_events(text: &Text, t: &Timeline) -> Vec<(Duration, Duration, u8, String)> {
     let (w, h) = (t.width as f64, t.height as f64);
     let s = style(text.preset);
+    // A marker on a boxed preset needs the box as a shape: the style's box
+    // is part of the text and would cover it.
+    let text = &Text {
+        radius: text
+            .radius
+            .or((text.marker.is_some() && s.boxed).then_some(0.0)),
+        ..text.clone()
+    };
     let align = text.align.unwrap_or(s.align);
     let size = text.size.map_or(s.size * h, f64::from);
     let dx = text.offset.0 * w;
     let dy = text.offset.1 * h + bar_shift(text, align, s.margin_y * h, &t.bars, h);
-    let chars = segments(&text.text, text.highlight.is_some());
+    let chars = segments(
+        &text.text,
+        text.highlight.is_some() || text.marker.is_some(),
+    );
+    let weight = text.weight.unwrap_or(if s.bold { 700 } else { 400 });
+    let face = crate::font::face(&t.faces, text.font.as_deref().unwrap_or(&t.font), weight);
+    let spacing = text.letter_spacing.map_or(s.spacing * h, |ls| ls * size);
+    let measure = |l: &[(char, bool)]| -> f64 {
+        let l: String = l.iter().map(|c| c.0).collect();
+        face.map_or(0.0, |f| f.width(&l, size, spacing))
+    };
+    let row = (align - 1) / 3;
+    // 0 for a left anchor, 0.5 centered, 1 right.
+    let col = ((align - 1) % 3) as f64 / 2.0;
+    let (ax, ay) = anchor(&s, align, w, h);
+    let (ax, ay) = (ax + dx, ay + dy);
 
     let mut groups = vec![(chars.clone(), 0.0)];
-    if let Some(lh) = text.line_height {
+    let spaced = text
+        .line_height
+        .or((text.animate == Animate::CharsUp).then_some(1.0));
+    if let Some(lh) = spaced {
         let lines: Vec<Vec<(char, bool)>> =
             chars.split(|c| c.0 == '\n').map(|l| l.to_vec()).collect();
         let n = lines.len() as f64;
@@ -1127,7 +1199,7 @@ fn text_events(text: &Text, t: &Timeline) -> Vec<(Duration, Duration, u8, String
             .enumerate()
             .map(|(k, l)| {
                 let k = k as f64;
-                let y = match (align - 1) / 3 {
+                let y = match row {
                     0 => -(n - 1.0 - k) * step,
                     1 => (k - (n - 1.0) / 2.0) * step,
                     _ => k * step,
@@ -1137,56 +1209,126 @@ fn text_events(text: &Text, t: &Timeline) -> Vec<(Duration, Duration, u8, String
             .collect();
     }
 
+    // The ticker moves everything from just off the right edge to just off
+    // the left one, all lines by the same distance.
+    let widest = chars
+        .split(|c| c.0 == '\n')
+        .map(measure)
+        .fold(0.0, f64::max);
+    let from = ax - col * widest;
+    let ticker = (text.animate == Animate::Ticker).then_some((w - from, -widest - from));
     // Spaced lines enter one after another and leave together.
-    let stagger = (text.length / 4 / groups.len() as u32).min(Duration::from_millis(150));
+    let stagger = match ticker {
+        Some(_) => Duration::ZERO,
+        None => (text.length / 4 / groups.len() as u32).min(Duration::from_millis(150)),
+    };
     let mut out = Vec::new();
     for (k, (chars, y)) in groups.into_iter().enumerate() {
-        let delay = stagger * k as u32;
         let line = Text {
-            start: text.start + delay,
-            length: text.length - delay,
+            start: text.start + stagger * k as u32,
+            length: text.length - stagger * k as u32,
             ..text.clone()
         };
-        if let Some(sh) = &text.shadow {
-            let (sx, sy) = (dx + sh.offset.0, dy + y + sh.offset.1);
-            for (a, b, body) in line_events(&line, t, align, size, (sx, sy), Some(sh), &chars) {
+        let lines: Vec<&[(char, bool)]> = chars.split(|c| c.0 == '\n').collect();
+        let n = lines.len() as f64;
+        let bw = lines.iter().map(|l| measure(l)).fold(0.0, f64::max);
+        let top = ay + y - [n * size, n * size / 2.0, 0.0][row as usize];
+        let left = |lw: f64| ax - col * lw;
+
+        let mut shapes = Vec::new();
+        if let Some(r) = text.radius {
+            let pad = s.outline * h;
+            let (x, y) = (left(bw) - pad, top - pad);
+            let (bw, bh) = (bw + 2.0 * pad, n * size + 2.0 * pad);
+            let color = text.accent.unwrap_or(s.accent);
+            // Anchored like the text, so both scale about the same point.
+            let at = (x + col * bw, y + [1.0, 0.5, 0.0][row as usize] * bh);
+            let body = rounded_rect(bw, bh, r.min(bh.min(bw) / 2.0));
+            shapes.push((body, color, align, at, false));
+        }
+        if let Some(color) = text.marker {
+            for (i, l) in lines.iter().enumerate() {
+                let x = left(measure(l));
+                let mut from = 0;
+                while let Some(a) = (from..l.len()).find(|&i| l[i].1) {
+                    let b = (a..l.len()).find(|&i| !l[i].1).unwrap_or(l.len());
+                    // Where letter `a` starts: the text through it, less its own width, so
+                    // the kerning before it counts.
+                    let x0 = measure(&l[..=a]) - measure(&l[a..=a]);
+                    let x1 = measure(&l[..b]) - spacing;
+                    let body = rounded_rect(x1 - x0 + 0.1 * size, 0.3 * size, 0.06 * size);
+                    let at = (x + x0 - 0.05 * size, top + (i as f64 + 0.6) * size);
+                    shapes.push((body, color, 7, at, true));
+                    from = b;
+                }
+            }
+        }
+        for (body, color, align, at, sweep) in shapes {
+            let kind = Kind::Shape { body, color, sweep };
+            let (bx, by) = anchor(&s, align, w, h);
+            let shift = (at.0 - bx, at.1 - by);
+            for (a, b, body) in line_events(&line, t, align, size, shift, &kind, &[], ticker) {
                 out.push((a, b, 0, body));
             }
         }
-        for (a, b, body) in line_events(&line, t, align, size, (dx, dy + y), None, &chars) {
-            out.push((a, b, 1, body));
+
+        // chars-up: each letter rises on its own, anchored left on its line.
+        let pieces = if text.animate == Animate::CharsUp {
+            let letters: Vec<usize> = (0..chars.len())
+                .filter(|&i| !chars[i].0.is_whitespace())
+                .collect::<Vec<_>>();
+            let step =
+                (line.length / 4 / letters.len().max(1) as u32).min(Duration::from_millis(40));
+            let x = left(measure(&chars)) - anchor(&s, row * 3 + 1, w, h).0;
+            letters
+                .iter()
+                .enumerate()
+                .map(|(j, &i)| {
+                    let shift = (x + measure(&chars[..=i]) - measure(&chars[i..=i]), dy + y);
+                    let rise = Text {
+                        start: line.start + step * j as u32,
+                        length: line.length - step * j as u32,
+                        animate: Animate::SlideUp,
+                        ..line.clone()
+                    };
+                    (vec![chars[i]], row * 3 + 1, shift, rise)
+                })
+                .collect()
+        } else {
+            vec![(chars, align, (dx, dy + y), line)]
+        };
+        for (chars, align, (px, py), line) in pieces {
+            if let Some(sh) = &text.shadow {
+                let shift = (px + sh.offset.0, py + sh.offset.1);
+                let kind = Kind::Shadow(sh);
+                for (a, b, body) in line_events(&line, t, align, size, shift, &kind, &chars, ticker)
+                {
+                    out.push((a, b, 0, body));
+                }
+            }
+            for (a, b, body) in
+                line_events(&line, t, align, size, (px, py), &Kind::Text, &chars, ticker)
+            {
+                out.push((a, b, 1, body));
+            }
         }
     }
     out
 }
 
-/// The events of `chars`, drawn at the anchor moved by `shift`, as the
-/// text itself or, with `shadow`, as its blurred shadow.
-fn line_events(
+/// The tags that style the letters: color, accent, size, font, weight,
+/// spacing, stroke, and the shadow copy's look.
+fn text_tags(
+    tags: &mut String,
     text: &Text,
-    t: &Timeline,
-    align: u8,
+    s: &Style,
     size: f64,
-    shift: (f64, f64),
+    h: f64,
     shadow: Option<&TextShadow>,
-    chars: &[(char, bool)],
-) -> Vec<(Duration, Duration, String)> {
-    let (w, h) = (t.width as f64, t.height as f64);
-    let s = style(text.preset);
-    let len_ms = text.length.as_millis() as u64;
-    let fade_out = (len_ms / 4).min(200);
-    // An exit other than a fade plays as an event of its own at the end.
-    let exit_ms = match text.exit {
-        Exit::Fade | Exit::None => 0,
-        _ => (len_ms / 4).min(300),
-    };
-    let out = if text.exit == Exit::Fade { fade_out } else { 0 };
-    let base_color = shadow.map_or(text.color.unwrap_or(WHITE), |sh| sh.color);
-
-    let mut tags = format!("\\an{}", align);
+) {
     if let Some(c) = text.color {
         write!(
-            tags,
+            *tags,
             "\\1c&H{:02X}{:02X}{:02X}&\\1a&H{:02X}&",
             c.b, c.g, c.r, c.alpha
         )
@@ -1194,33 +1336,33 @@ fn line_events(
     }
     if let Some(a) = text.accent {
         write!(
-            tags,
+            *tags,
             "\\3c&H{:02X}{:02X}{:02X}&\\3a&H{:02X}&",
             a.b, a.g, a.r, a.alpha
         )
         .unwrap();
         if !s.boxed {
-            write!(tags, "\\bord{:.1}", 0.004 * h).unwrap();
+            write!(*tags, "\\bord{:.1}", 0.004 * h).unwrap();
         }
     }
     if let Some(size) = text.size {
-        write!(tags, "\\fs{}", size).unwrap();
+        write!(*tags, "\\fs{}", size).unwrap();
     }
     if let Some(f) = &text.font {
-        write!(tags, "\\fn{}", f).unwrap();
+        write!(*tags, "\\fn{}", f).unwrap();
     }
     match text.weight {
         Some(400) => tags.push_str("\\b0"),
         Some(700) => tags.push_str("\\b1"),
-        Some(n) => write!(tags, "\\b{}", n).unwrap(),
+        Some(n) => write!(*tags, "\\b{}", n).unwrap(),
         None => {}
     }
     if let Some(ls) = text.letter_spacing {
-        write!(tags, "\\fsp{:.1}", ls * size).unwrap();
+        write!(*tags, "\\fsp{:.1}", ls * size).unwrap();
     }
     if let Some((c, width)) = text.stroke {
         write!(
-            tags,
+            *tags,
             "\\3c&H{:02X}{:02X}{:02X}&\\3a&H{:02X}&\\bord{:.1}",
             c.b, c.g, c.r, c.alpha, width
         )
@@ -1229,7 +1371,7 @@ fn line_events(
     if let Some(sh) = shadow {
         let c = sh.color;
         write!(
-            tags,
+            *tags,
             "\\1c&H{:02X}{:02X}{:02X}&\\1a&H{:02X}&\\3a&HFF&\\4a&HFF&\\bord0\\shad0\\blur{:.1}",
             c.b, c.g, c.r, c.alpha, sh.blur
         )
@@ -1238,18 +1380,75 @@ fn line_events(
         // The blurred copy replaces the style's hard shadow.
         tags.push_str("\\shad0");
     }
+}
 
+/// The events of `chars`, drawn at the anchor moved by `shift`, as the
+/// text itself or, with `shadow`, as its blurred shadow.
+#[allow(clippy::too_many_arguments)]
+fn line_events(
+    text: &Text,
+    t: &Timeline,
+    align: u8,
+    size: f64,
+    shift: (f64, f64),
+    kind: &Kind,
+    chars: &[(char, bool)],
+    ticker: Option<(f64, f64)>,
+) -> Vec<(Duration, Duration, String)> {
+    let shadow = match kind {
+        Kind::Shadow(sh) => Some(*sh),
+        _ => None,
+    };
+    let (shape, sweep) = match kind {
+        Kind::Shape { body, sweep, .. } => (Some(body), *sweep),
+        _ => (None, false),
+    };
+    let exit = text.exit;
+    // Shapes skip what only letters can do: color flashes, clipping to the
+    // text, and (for a sweeping marker) scaling.
+    let animate = match (shape.is_some(), text.animate) {
+        (true, Animate::MaskReveal) => Animate::SlideUp,
+        (true, Animate::Pop | Animate::ZoomOut) if sweep => Animate::Fade,
+        (
+            true,
+            Animate::Typewriter
+            | Animate::Words
+            | Animate::Counter
+            | Animate::CharsUp
+            | Animate::Glitch,
+        ) => Animate::Fade,
+        (_, a) => a,
+    };
+    let (w, h) = (t.width as f64, t.height as f64);
+    let s = style(text.preset);
+    let len_ms = text.length.as_millis() as u64;
+    let fade_out = (len_ms / 4).min(200);
+    // An exit other than a fade plays as an event of its own at the end.
+    let exit_ms = match exit {
+        Exit::Fade | Exit::None => 0,
+        _ => (len_ms / 4).min(300),
+    };
+    let out = if exit == Exit::Fade { fade_out } else { 0 };
+    let base_color = shadow.map_or(text.color.unwrap_or(WHITE), |sh| sh.color);
+
+    let mut tags = format!("\\an{}", align);
+    if let Kind::Shape { color: c, .. } = kind {
+        write!(
+            tags,
+            "\\1c&H{:02X}{:02X}{:02X}&\\1a&H{:02X}&\\bord0\\shad0\\p1",
+            c.b, c.g, c.r, c.alpha
+        )
+        .unwrap();
+    } else {
+        text_tags(&mut tags, text, &s, size, h, shadow);
+    }
+    if shape.is_none() && text.radius.is_some() {
+        // The rounded shape replaces the style's box.
+        tags.push_str("\\3a&HFF&\\4a&HFF&");
+    }
     // Where libass anchors the text for this alignment, for \move and \pos.
-    let ax = match align % 3 {
-        1 => s.margin_x * w,
-        2 => w / 2.0,
-        _ => w - s.margin_x * w,
-    } + shift.0;
-    let ay = match (align - 1) / 3 {
-        0 => h - s.margin_y * h,
-        1 => h / 2.0,
-        _ => s.margin_y * h,
-    } + shift.1;
+    let (ax, ay) = anchor(&s, align, w, h);
+    let (ax, ay) = (ax + shift.0, ay + shift.1);
     let pos = if shift != (0.0, 0.0) {
         format!("\\pos({ax:.0},{ay:.0})")
     } else {
@@ -1264,11 +1463,12 @@ fn line_events(
         _ => None,
     };
     let lines = line_tags(text.preset, h);
-    let draw = |chars: &[(char, bool)], from: usize, to: usize| {
-        render(chars, from, to, &base, hl.as_deref(), &lines)
+    let draw = |chars: &[(char, bool)], from: usize, to: usize| match shape {
+        Some(body) => body.clone(),
+        None => render(chars, from, to, &base, hl.as_deref(), &lines),
     };
 
-    let anim = match text.animate {
+    let mut anim = match animate {
         Animate::None => String::new(),
         Animate::Fade => format!("\\fad(250,{out})"),
         Animate::Pop => format!(
@@ -1303,8 +1503,21 @@ fn line_events(
                 top + block + 0.1 * size
             )
         }
-        Animate::Typewriter | Animate::Words | Animate::Counter => format!("\\fad(0,{out})"),
+        Animate::Typewriter | Animate::Words | Animate::Counter | Animate::CharsUp => {
+            format!("\\fad(0,{out})")
+        }
+        Animate::Ticker => {
+            let (from, to) = ticker.unwrap_or_default();
+            format!(
+                "\\fad(0,{out})\\move({:.0},{ay:.0},{:.0},{ay:.0})",
+                ax + from,
+                ax + to
+            )
+        }
     };
+    if sweep {
+        anim.push_str("\\fscx0\\t(250,600,\\fscx100)");
+    }
     let pos_for = |anim: &str| {
         if anim.contains("\\move") {
             ""
@@ -1314,7 +1527,7 @@ fn line_events(
     };
 
     let end = text.start + text.length - Duration::from_millis(exit_ms);
-    let mut events: Vec<(Duration, Duration, String)> = match text.animate {
+    let mut events: Vec<(Duration, Duration, String)> = match animate {
         Animate::Typewriter => {
             let step =
                 Duration::from_millis((len_ms * 6 / 10 / chars.len().max(1) as u64).clamp(1, 60));
@@ -1350,6 +1563,10 @@ fn line_events(
             // fill, outline or box, and shadow.
             let restore = match shadow {
                 Some(sh) => format!("\\1a&H{:02X}&", sh.color.alpha),
+                // A rounded box hides the style's own box and shadow.
+                None if text.radius.is_some() => {
+                    format!("\\1a&H{:02X}&", text.color.map_or(0, |c| c.alpha))
+                }
                 None => format!(
                     "\\1a&H{:02X}&\\3a&H{:02X}&\\4a&H60&",
                     text.color.map_or(0, |c| c.alpha),
@@ -1439,7 +1656,7 @@ fn line_events(
 
     if exit_ms > 0 {
         let d = exit_ms;
-        let exit = match text.exit {
+        let exit = match exit {
             Exit::SlideDown => format!(
                 "\\fad(0,{d})\\move({ax:.0},{ay:.0},{ax:.0},{:.0},0,{d})",
                 ay + 0.05 * h
@@ -1755,6 +1972,58 @@ mod tests {
             "{}",
             e[1]
         );
+    }
+
+    #[test]
+    fn measured_texts_get_a_rounded_box_a_marker_a_ticker_and_rising_letters() {
+        let dir = std::env::temp_dir().join("vidcapture-measure-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let font = dir.join("Brand.ttf");
+        std::fs::write(&font, crate::font::tests::tiny("Brand", 700)).unwrap();
+        let e = dialogue(&format!(
+            r##"{{"clips":[{{"color":"#000000","length":3}}],"fonts":[{:?}],"font":"Brand","text":[
+                {{"text":"AB","preset":"badge","radius":1000,"animate":"none"}},
+                {{"text":"A**B**","marker":"#ff0000","animate":"none"}},
+                {{"text":"AB","animate":"ticker"}},
+                {{"text":"AB","animate":"chars-up"}},
+                {{"text":"A","preset":"badge","radius":1000,"animate":"none"}}]}}"##,
+            font
+        ));
+        // Badge: "AB" is 30.2 px of glyphs plus 2 × 4.3 px spacing, padded
+        // by 8.6 px: a 56.2 × 47.5 pill whose radius is half its height.
+        assert!(
+            e[0].starts_with("Dialogue: 0,")
+                && e[0].contains(
+                    "\\an8\\1c&H5777D9&\\1a&H00&\\bord0\\shad0\\p1\\pos(960,348)}m 23.8 0 l 32.4 0"
+                ),
+            "{}",
+            e[0]
+        );
+        assert!(
+            e[1].starts_with("Dialogue: 1,") && e[1].contains("\\3a&HFF&\\4a&HFF&"),
+            "{}",
+            e[1]
+        );
+        // Marker: under "B" only, growing from its left edge.
+        assert!(e[2].contains("\\fscx0\\t(250,600,\\fscx100)"), "{}", e[2]);
+        // Without a highlight color the marked word keeps the text's color.
+        assert!(e[3].ends_with("}AB"), "{}", e[3]);
+        // Ticker: 91.8 px wide, from off the right edge to off the left one.
+        assert!(
+            e[4].contains("\\fad(0,200)\\move(1966,540,-46,540)"),
+            "{}",
+            e[4]
+        );
+        // chars-up: one rising event per letter, the second a step later.
+        assert_eq!(e.len(), 9, "{:?}", e);
+        assert!(e[5].contains("\\move(") && e[5].ends_with("}A"), "{}", e[5]);
+        assert!(
+            e[6].starts_with("Dialogue: 1,0:00:00.04,") && e[6].ends_with("}B"),
+            "{}",
+            e[6]
+        );
+        // A box narrower than it is tall rounds into a circle, not a bowtie.
+        assert!(e[7].contains("}m 19.9 0 l 19.9 0"), "{}", e[7]);
     }
 
     #[test]

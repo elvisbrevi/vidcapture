@@ -85,6 +85,17 @@ reading frames or levels back, not by reading the filter docs.
   `diagnose_drawtext_failure` does, with platform advice from `platform.rs`.
 - Gradients inside text, real motion blur, and 3D are out of ffmpeg's reach:
   render them to an image or alpha clip and `overlay` it.
+- libass does not report text widths. `font.rs` reads advances from the
+  `fonts` files (`cmap`, `hmtx`; scale `\fs / (OS/2 winAscent + winDescent)`,
+  which is how libass sizes text) for rounded boxes, markers, chars-up and
+  ticker, plus pair kerning from `GPOS` (`kern` feature, PairPos 1/2,
+  extension lookups) or the old `kern` table. The ASS sets `Kerning: yes`
+  (libass leaves it off by default), and libass skips kerning on text with
+  letter spacing, so `Font::width` does too. Measured within 1% of rendered
+  Inter and DejaVu.
+  Shapes are `\p1` drawings from (0,0) placed by their top-left corner
+  (`\an7`), on layer 0 under the text; the style's box is hidden with
+  `\3a&HFF&\4a&HFF&`.
 - libass has no line spacing: `line_height` draws each line as its own
   event at a computed `\pos`, each entering up to 150 ms after the last. A shadow with its own blur is a copy of the
   text on layer 0 (`\bord0\shad0\blur`), since `\blur` on one event also

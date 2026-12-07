@@ -3,6 +3,7 @@ mod cli;
 mod compose;
 mod cut;
 mod ffmpeg;
+mod font;
 mod label;
 mod output;
 mod platform;
