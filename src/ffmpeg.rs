@@ -17,6 +17,9 @@ pub struct CaptureConfig {
     pub verbose: bool,
     /// Where the screen and audio are recorded from.
     pub devices: CaptureDevices,
+    /// Leave the pointer out of the picture: `render` redraws it from the
+    /// input log. (avfoundation leaves it out already.)
+    pub hide_cursor: bool,
 }
 
 /// The screen and audio devices one capture session records from.
@@ -52,7 +55,13 @@ impl CaptureConfig {
             interval: None,
             verbose: false,
             devices,
+            hide_cursor: false,
         }
+    }
+
+    pub fn with_hidden_cursor(mut self, hide: bool) -> Self {
+        self.hide_cursor = hide;
+        self
     }
 
     pub fn with_duration(mut self, duration: Duration) -> Self {
@@ -171,6 +180,9 @@ pub fn build_capture_command(config: &CaptureConfig) -> Command {
     for input in &inputs {
         if !on_macos {
             cmd.args(["-thread_queue_size", LIVE_INPUT_QUEUE_SIZE]);
+        }
+        if config.hide_cursor && input.format == "x11grab" {
+            cmd.args(["-draw_mouse", "0"]);
         }
         cmd.args(["-f", input.format, "-i", &input.target]);
     }
@@ -1311,6 +1323,19 @@ mod tests {
                 OUTPUT,
             ]
         );
+    }
+
+    /// With an input log, `render` draws the pointer, so x11grab leaves it out.
+    #[test]
+    fn linux_capture_for_an_input_log_hides_the_pointer() {
+        let config = CaptureConfig::new(
+            OUTPUT.to_string(),
+            screen_only(Screen::X11 { display: ":0".to_string() }),
+        )
+        .with_hidden_cursor(true);
+        let args = get_args(&build_capture_command(&config));
+
+        assert!(args.join(" ").contains("-draw_mouse 0 -f x11grab -i :0"), "{args:?}");
     }
 
     #[test]

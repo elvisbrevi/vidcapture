@@ -49,6 +49,11 @@ pub struct StartArgs {
     #[arg(short, long)]
     pub output: Option<PathBuf>,
 
+    /// Also log the pointer, clicks and key-press times to <name>.input.json
+    /// (X11 and macOS), so render can redraw the cursor and zoom on clicks
+    #[arg(long, conflicts_with = "every")]
+    pub log_input: bool,
+
     /// Show ffmpeg output (shortcut for RUST_LOG debug)
     #[arg(short, long)]
     pub verbose: bool,

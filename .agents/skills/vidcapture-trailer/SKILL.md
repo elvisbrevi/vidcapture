@@ -21,6 +21,11 @@ look at a preview, and render.
    page switch or scroll, nothing small to follow), write
    `"zoom": {"auto": true, "fallback": "center-of-change"}` so the shot still
    moves: a slow push from 1 to 1.15 over the clip.
+   If the user records for you, record with `vidcapture start --log-input`:
+   with `<name>.input.json` beside the video, `render` draws a large smooth
+   cursor with click ripples and `"zoom": "auto"` follows the clicks and
+   typing. Add `"cursor": "hide-idle"` on long shots where the pointer rests,
+   and `input_offset` (e.g. -0.2) if ripples land late.
    Watch the footage's key moments as frames when you cannot tell what is
    on screen: `ffmpeg -ss 12 -i FILE -frames:v 1 -update 1 frame.png`.
 2. **Plan the beats before writing JSON.** Write a short beat sheet: second by

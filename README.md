@@ -218,6 +218,12 @@ vidcapture zoom demo.mp4 --from 12s --to 20s   # auto-zoom keyframes to paste
   `linear`, `snap`) to a `scale` and `center`; or `"zoom": "auto"`.
   `{"auto": true, "fallback": "center-of-change"}` zooms slowly (1 → 1.15)
   toward what changed when the footage has no small activity to follow.
+- **Cursor**: record with `vidcapture start --log-input` (X11 and macOS) to
+  also write `<name>.input.json`: the pointer path, clicks, and the *times*
+  of key presses (never which keys). `render` then redraws a larger, smoothed
+  cursor with a ripple on each click (`"cursor": "hide-idle"` fades it out at
+  rest, `"none"` skips it), and `"zoom": "auto"` zooms on clicks and typing.
+  `input_offset` shifts the log if clicks look early or late.
 - **Effects**: `glitch`, `shake`, `flash`, `vignette`, `grain`, `blur`,
   `mono`, `zoom-punch`, `chromatic`, `light-leak`, `motion-blur`,
   `color-grade` (`preset` or a `.cube` `lut`) and `spotlight` (a lit

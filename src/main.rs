@@ -4,6 +4,7 @@ mod compose;
 mod cut;
 mod ffmpeg;
 mod font;
+mod input_log;
 mod label;
 mod output;
 mod platform;
@@ -29,7 +30,7 @@ fn main() {
     let args = Args::parse();
 
     let (name, result) = match args.command {
-        Command::Start(start_args) => ("start", run_capture(start_args).map(|p| vec![p])),
+        Command::Start(start_args) => ("start", run_capture(start_args)),
         Command::Cut(cut_args) => ("cut", cut::run(cut_args).map(|p| vec![p])),
         Command::Label(label_args) => ("label", label::run(label_args).map(|p| vec![p])),
         Command::Render(render_args) => ("render", render::run(render_args)),
@@ -75,7 +76,7 @@ fn json_result(
     }
 }
 
-fn run_capture(args: StartArgs) -> anyhow::Result<PathBuf> {
+fn run_capture(args: StartArgs) -> anyhow::Result<Vec<PathBuf>> {
     // Resolve output directory (creating it if -o is set), generate the
     // timestamped filename, and pick a non-colliding final path.
     let timestamp = Local::now();
@@ -92,7 +93,8 @@ fn run_capture(args: StartArgs) -> anyhow::Result<PathBuf> {
 
     // Build ffmpeg config
     let ffmpeg_config = CaptureConfig::new(path.to_string_lossy().to_string(), devices)
-        .with_verbose(args.verbose);
+        .with_verbose(args.verbose)
+        .with_hidden_cursor(args.log_input);
 
     let ffmpeg_config = match args.duration {
         Some(d) => ffmpeg_config.with_duration(d),
@@ -111,6 +113,11 @@ fn run_capture(args: StartArgs) -> anyhow::Result<PathBuf> {
     // implementation restores the terminal even when capture returns an error.
     // Created before ffmpeg starts, so a stop signal can never orphan it.
     let key_listener = terminal::StopKeyListener::new();
+    // Started just before ffmpeg, so the log's clock is ffmpeg's.
+    let recorder = args
+        .log_input
+        .then(input_log::Recorder::start)
+        .transpose()?;
     session.start()?;
 
 
@@ -151,9 +158,15 @@ fn run_capture(args: StartArgs) -> anyhow::Result<PathBuf> {
         // user can copy/paste it (e.g. `ls ${Saved to ...}`).
         let display = output::segment_display_pattern(&path);
         terminal::print_saved(&display);
-        Ok(display)
+        Ok(vec![display])
     } else {
         terminal::print_saved(&path);
-        Ok(path)
+        let mut written = vec![path.clone()];
+        if let Some(recorder) = recorder {
+            let log = recorder.finish(&path)?;
+            eprintln!("Input log saved to {}", log.display());
+            written.push(log);
+        }
+        Ok(written)
     }
 }

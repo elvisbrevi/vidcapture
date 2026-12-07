@@ -258,6 +258,8 @@ pub fn format_help_for(platform: Platform) -> String {
     help.push_str("                             Default: current working directory.\n");
     help.push_str("                             Example: ./recordings/\n");
     help.push_str("                             Created if it does not exist. Filenames auto-increment on collision.\n");
+    help.push_str("        --log-input          Also write <name>.input.json: pointer, clicks, key-press times\n");
+    help.push_str("                             (X11, macOS). render redraws the cursor and zooms on clicks.\n");
     help.push_str("    -v, --verbose            Show ffmpeg output while recording.\n");
     help.push_str("    Without a keyboard, stop a capture by writing s to its stdin or,\n");
     help.push_str("    on macOS and Linux, by sending it SIGINT or SIGTERM.\n\n");

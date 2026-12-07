@@ -13,8 +13,8 @@ use std::time::Duration;
 use crate::ffmpeg::{escape_filter_value, format_seconds};
 use crate::timeline::{
     Animate, AssColor, AudioInput, AudioLayer, Backdrop, Bar, BarAnimate, BarPosition, Clip,
-    ClipInput, Ease, EffectKind, Exit, Fit, Frame, Grade, Preset, Sfx, Text, TextShadow, Timeline,
-    Titlebar, ZoomKey,
+    ClipInput, Cursor, Ease, EffectKind, Exit, Fit, Frame, Grade, Preset, Sfx, Text, TextShadow,
+    Timeline, Titlebar, ZoomKey,
 };
 
 /// Where the caller copies the timeline's `fonts` for the ASS document at
@@ -375,6 +375,22 @@ fn video_speed(speed: f64) -> String {
     }
 }
 
+/// Filters on a clip's source frames, before anything scales them: the
+/// redrawn cursor (on the source's own clock), then the speed change.
+fn source_filters(clip: &Clip) -> String {
+    let cursor = clip
+        .pointer
+        .as_ref()
+        .and_then(|p| p.ass.as_ref())
+        .map_or(String::new(), |ass| {
+            format!(
+                "ass=filename={},",
+                escape_filter_value(&ass.to_string_lossy())
+            )
+        });
+    cursor + &video_speed(clip.speed)
+}
+
 /// `atempo` that keeps a clip's sound in step with [`video_speed`], chained
 /// in steps of at most 2: ffmpeg before 4.3 caps one `atempo` there.
 fn audio_speed(mut speed: f64) -> String {
@@ -463,7 +479,7 @@ pub fn build_render_filter(
                     format!("color=c={}:s={w}x{h}:r={fps}:d={length}", t.background)
                 };
                 parts.push(format!("{bg}[bg{i}]"));
-                let speed = video_speed(clip.speed);
+                let speed = source_filters(clip);
                 match &clip.frame {
                     Some(frame) => {
                         let size = match &clip.input {
@@ -491,7 +507,7 @@ pub fn build_render_filter(
                         format!("scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}")
                     }
                 };
-                format!("[{}:v]{}{},fps={}", k, video_speed(clip.speed), fit, fps)
+                format!("[{}:v]{}{},fps={}", k, source_filters(clip), fit, fps)
             }
             (_, None) => unreachable!("file clips always have an input"),
         };
@@ -1115,6 +1131,162 @@ fn ass_time(d: Duration) -> String {
         cs / 100 % 60,
         cs % 100
     )
+}
+
+/// Rate the cursor's path is sampled and drawn at.
+const CURSOR_RATE: f64 = 30.0;
+/// Samples on each side averaged into one drawn position: about ±0.1s.
+const CURSOR_SMOOTH: usize = 3;
+/// `cursor: "hide-idle"` fades a pointer out after it rests this long.
+const CURSOR_IDLE: f64 = 1.5;
+const CURSOR_FADE: f64 = 0.25;
+/// A classic arrow, its tip at (0, 0), 20 units tall.
+const ARROW: &str = "m 0 0 l 0 17 l 4 13 l 7 20 l 10 19 l 7 12 l 12 12";
+/// How long a click's ripple grows and fades.
+const RIPPLE: f64 = 0.45;
+
+/// The ASS document that redraws a clip's logged pointer on its source
+/// frames: a larger, smoothed arrow and a ripple on each click. Drawn before
+/// the clip is scaled, framed and zoomed, so it follows all of that. `None`
+/// when the clip has no log to draw.
+pub fn build_cursor_ass(clip: &Clip) -> Option<String> {
+    let p = clip.pointer.as_ref().filter(|p| p.cursor != Cursor::None)?;
+    let ClipInput::Video {
+        start,
+        size: Some((w, h)),
+        ..
+    } = &clip.input
+    else {
+        return None;
+    };
+    let (w, h) = (*w as f64, *h as f64);
+    let log = &p.log;
+    // Log times and positions to clip-relative source seconds and pixels.
+    let begin = start.as_secs_f64() - p.offset;
+    let place = |e: &[f64; 3]| {
+        (
+            e[0] - begin,
+            e[1] / log.screen[0].max(1.0) * w,
+            e[2] / log.screen[1].max(1.0) * h,
+        )
+    };
+    let moves: Vec<_> = log.moves.iter().map(place).collect();
+    let clicks: Vec<_> = log.clicks.iter().map(place).collect();
+    let first = moves.first()?;
+    let span = clip.length.as_secs_f64() * clip.speed;
+    let n = (span * CURSOR_RATE).ceil() as usize;
+
+    // Where the pointer was at each sample, held from the last move, and
+    // when it last moved or clicked.
+    let (mut held, mut rested) = (Vec::with_capacity(n + 1), Vec::with_capacity(n + 1));
+    let (mut m, mut c, mut pos, mut active) = (0, 0, (first.1, first.2), 0.0f64);
+    for k in 0..=n {
+        let t = k as f64 / CURSOR_RATE;
+        while m < moves.len() && moves[m].0 <= t {
+            (pos, active) = ((moves[m].1, moves[m].2), active.max(moves[m].0));
+            m += 1;
+        }
+        while c < clicks.len() && clicks[c].0 <= t {
+            active = active.max(clicks[c].0);
+            c += 1;
+        }
+        held.push(pos);
+        rested.push(t - active);
+    }
+    let smooth: Vec<(f64, f64)> = (0..=n)
+        .map(|k| {
+            let window = &held[k.saturating_sub(CURSOR_SMOOTH)..=(k + CURSOR_SMOOTH).min(n)];
+            let count = window.len() as f64;
+            (
+                window.iter().map(|p| p.0).sum::<f64>() / count,
+                window.iter().map(|p| p.1).sum::<f64>() / count,
+            )
+        })
+        .collect();
+
+    let scale = h * 0.032 / 20.0 * 100.0;
+    let border = (h / 1080.0 * 1.6).max(1.0);
+    let mut doc = format!(
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: {w}\nPlayResY: {h}\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\n\
+         Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+         Style: Cursor,Sans,20,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,{border:.1},0,7,0,0,0,1\n\n[Events]\n\
+         Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    );
+    let time = |t: f64| ass_time(Duration::from_secs_f64(t.max(0.0)));
+    for &(t, x, y) in clicks.iter().filter(|c| (0.0..span).contains(&c.0)) {
+        let r = h * 0.03;
+        writeln!(
+            doc,
+            "Dialogue: 0,{},{},Cursor,,0,0,0,,{{\\an5\\pos({x:.1},{y:.1})\\bord{border:.1}\\1a&HB0&\\3a&H30&\\fscx30\\fscy30\\t(0,{},\\fscx100\\fscy100\\1a&HFF&\\3a&HFF&)\\p1}}{}{{\\p0}}",
+            time(t),
+            time(t + RIPPLE),
+            (RIPPLE * 1000.0) as u32,
+            circle(r)
+        )
+        .unwrap();
+    }
+    // One event per sample, merged while the pointer rests.
+    /// Start, end, from, to and alpha of one drawn arrow.
+    type Arrow = (f64, f64, (f64, f64), (f64, f64), u8);
+    let mut pending: Option<Arrow> = None;
+    let flush = |e: Arrow, doc: &mut String| {
+        let (t0, t1, a, b, alpha) = e;
+        let place = if a == b {
+            format!("\\pos({:.1},{:.1})", a.0, a.1)
+        } else {
+            format!("\\move({:.1},{:.1},{:.1},{:.1})", a.0, a.1, b.0, b.1)
+        };
+        writeln!(
+            doc,
+            "Dialogue: 1,{},{},Cursor,,0,0,0,,{{\\an7{place}\\alpha&H{alpha:02X}&\\fscx{scale:.0}\\fscy{scale:.0}\\p1}}{ARROW}{{\\p0}}",
+            time(t0),
+            time(t1)
+        )
+        .unwrap();
+    };
+    for k in 0..n {
+        let (t0, t1) = (
+            k as f64 / CURSOR_RATE,
+            ((k + 1) as f64 / CURSOR_RATE).min(span),
+        );
+        let shown = match p.cursor {
+            Cursor::HideIdle => 1.0 - ((rested[k] - CURSOR_IDLE) / CURSOR_FADE).clamp(0.0, 1.0),
+            _ => 1.0,
+        };
+        let alpha = ((1.0 - shown) * 255.0).round() as u8;
+        let (a, b) = (smooth[k], smooth[k + 1]);
+        match &mut pending {
+            Some(e) if a == b && e.2 == e.3 && e.3 == a && e.4 == alpha => e.1 = t1,
+            _ => {
+                if let Some(e) = pending.take() {
+                    flush(e, &mut doc);
+                }
+                pending = (alpha < 255).then_some((t0, t1, a, b, alpha));
+            }
+        }
+    }
+    if let Some(e) = pending {
+        flush(e, &mut doc);
+    }
+    Some(doc)
+}
+
+/// An ASS drawing of a circle of radius `r`, from four Bézier quarters.
+/// libass places a drawing by its size from (0, 0), so it spans 0 to 2r.
+fn circle(r: f64) -> String {
+    let k = r * 0.5523;
+    let points = [
+        (k, -r, r, -k, r, 0.0),
+        (r, k, k, r, 0.0, r),
+        (-k, r, -r, k, -r, 0.0),
+        (-r, -k, -k, -r, 0.0, -r),
+    ];
+    let mut path = format!("m {r:.1} 0");
+    for q in points {
+        let [a, b, c, d, e, f] = [q.0, q.1, q.2, q.3, q.4, q.5].map(|v| v + r);
+        write!(path, " b {a:.1} {b:.1} {c:.1} {d:.1} {e:.1} {f:.1}").unwrap();
+    }
+    path
 }
 
 /// Escape text for an ASS event: braces would open an override block, and a
@@ -1943,6 +2115,55 @@ mod tests {
         assert!(g.contains("anullsrc=r=48000:cl=stereo:d=1.000"), "{}", g);
         assert!(g.contains("[l0lead][l0body]concat=n=2:v=0:a=1"), "{}", g);
         assert!(g.ends_with("alimiter=limit=0.95:level=0[aout]"), "{}", g);
+    }
+
+    /// A logged pointer becomes an arrow that follows it, a ripple on each
+    /// click, an `ass` pass on the clip's source frames, and with hide-idle,
+    /// an arrow that fades out once it rests.
+    #[test]
+    fn a_logged_pointer_is_redrawn_on_the_source_frames() {
+        let mut t = timeline(r##"{"clips":[{"color":"#000000","length":4}]}"##);
+        let c = &mut t.clips[0];
+        c.input = ClipInput::Video {
+            path: "demo.mp4".into(),
+            start: Duration::from_secs(1),
+            has_audio: false,
+            size: Some((640, 360)),
+        };
+        c.pointer = Some(crate::timeline::Pointer {
+            log: crate::input_log::InputLog {
+                version: 1,
+                screen: [1280.0, 720.0],
+                moves: vec![
+                    [0.5, 100.0, 100.0],
+                    [1.5, 200.0, 100.0],
+                    [2.0, 400.0, 300.0],
+                ],
+                clicks: vec![[2.2, 400.0, 300.0]],
+                keys: vec![],
+            },
+            cursor: Cursor::HideIdle,
+            offset: 0.0,
+            ass: Some("cursor.ass".into()),
+        });
+        let doc = build_cursor_ass(&t.clips[0]).unwrap();
+        // Positions are halved to the 640x360 source; times count from `start`.
+        assert!(
+            doc.contains(
+                "Dialogue: 0,0:00:01.20,0:00:01.65,Cursor,,0,0,0,,{\\an5\\pos(200.0,150.0)"
+            ),
+            "{doc}"
+        );
+        assert!(doc.contains("\\move("), "{doc}");
+        // Resting from 1.2s (the click), it fades from 2.7s and is gone after 2.95s.
+        assert!(doc.contains("\\alpha&H00&"), "{doc}");
+        let last = doc.lines().last().unwrap();
+        assert!(last.starts_with("Dialogue: 1,0:00:02.9"), "{last}");
+        let graph = build_render_filter(&t, &[Some(0)], &[], None, None, Quality::Final);
+        assert!(
+            graph.contains("[0:v]ass=filename=cursor.ass,scale="),
+            "{graph}"
+        );
     }
 
     /// `json`'s clips as videos with input 0, 1, … and the given frame size.
