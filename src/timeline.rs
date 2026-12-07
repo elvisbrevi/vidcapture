@@ -49,6 +49,7 @@ pub enum TimeSpec {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClipSpec {
+    pub id: Option<String>,
     pub source: Option<PathBuf>,
     pub color: Option<String>,
     pub from: Option<TimeSpec>,
@@ -167,6 +168,30 @@ impl Timeline {
             total + clip.length - clip.transition.map_or(Duration::ZERO, |t| t.length)
         })
     }
+
+    /// Where each clip sits on the rendered video: `(start, end, visible_from,
+    /// visible_to)`. A clip starts and ends in the middle of its transitions,
+    /// where the eye sees the cut, so consecutive clips' spans meet exactly.
+    pub fn spans(&self) -> Vec<(Duration, Duration, Duration, Duration)> {
+        let incoming = |i: usize| {
+            self.clips
+                .get(i)
+                .and_then(|c| c.transition)
+                .map_or(Duration::ZERO, |t| t.length)
+        };
+        let mut from = Duration::ZERO;
+        self.clips
+            .iter()
+            .enumerate()
+            .map(|(i, clip)| {
+                from -= incoming(i);
+                let to = from + clip.length;
+                let span = (from + incoming(i) / 2, to - incoming(i + 1) / 2, from, to);
+                from = to;
+                span
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -194,6 +219,8 @@ pub enum Fit {
 
 #[derive(Debug, Clone)]
 pub struct Clip {
+    /// Name that times elsewhere on the timeline refer to (`"chat.start+0.3"`).
+    pub id: Option<String>,
     pub input: ClipInput,
     pub length: Duration,
     pub fit: Fit,
@@ -573,6 +600,36 @@ pub fn resolve(
 
     let mut first_video_size = None;
     let mut clips = Vec::new();
+    let mut ids: Vec<&str> = Vec::new();
+    for (i, clip) in spec.clips.iter().enumerate() {
+        let Some(id) = clip.id.as_deref() else {
+            continue;
+        };
+        let path = format!("clips[{}].id", i);
+        if id == "end"
+            || id.is_empty()
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            issues.push(Issue::new(
+                "invalid_clip_id",
+                path,
+                format!("Invalid clip id '{}'.", id),
+                "Use letters, digits, '_' and '-', e.g. \"chat\"; \"end\" is reserved.",
+            ));
+        } else if ids.contains(&id) {
+            issues.push(Issue::new(
+                "duplicate_clip_id",
+                path,
+                format!("Another clip already has the id '{}'.", id),
+                "Give every clip its own id.",
+            ));
+        } else {
+            ids.push(id);
+        }
+    }
+    let ids: Vec<Option<String>> = spec.clips.iter().map(|c| c.id.clone()).collect();
     for (i, clip) in spec.clips.into_iter().enumerate() {
         let path = format!("clips[{}]", i);
         if let Some(c) = resolve_clip(
@@ -584,7 +641,10 @@ pub fn resolve(
             &mut issues,
             &mut first_video_size,
         ) {
-            clips.push(c);
+            clips.push(Clip {
+                id: ids[i].clone(),
+                ..c
+            });
         }
     }
 
@@ -661,8 +721,8 @@ pub fn resolve(
     // With a broken clip the length is unknown: skip the end-of-video checks
     // rather than report every window as past it.
     let clips_ok = !clips.is_empty() && issues.is_empty();
-    let duration = if clips_ok {
-        Timeline {
+    let (duration, spans) = if clips_ok {
+        let t = Timeline {
             width,
             height,
             fps,
@@ -673,15 +733,21 @@ pub fn resolve(
             bars: vec![],
             audio: vec![],
             effects: vec![],
-        }
-        .duration()
+        };
+        let spans = t.spans().iter().map(|s| (s.0, s.1)).collect();
+        (t.duration(), Some(spans))
     } else {
-        Duration::MAX
+        (Duration::MAX, None)
+    };
+    let clock = Clock {
+        duration,
+        ids: &ids,
+        spans,
     };
 
     let mut texts = Vec::new();
     for (i, t) in spec.text.into_iter().enumerate() {
-        if let Some(t) = resolve_text(t, &format!("text[{}]", i), duration, &mut issues) {
+        if let Some(t) = resolve_text(t, &format!("text[{}]", i), &clock, &mut issues) {
             texts.push(t);
         }
     }
@@ -689,7 +755,7 @@ pub fn resolve(
     let mut bars = Vec::new();
     for (i, b) in spec.bars.into_iter().enumerate() {
         let path = format!("bars[{}]", i);
-        let Some((start, length)) = window(&path, b.from, b.to, b.length, duration, &mut issues)
+        let Some((start, length)) = window(&path, b.from, b.to, b.length, &clock, &mut issues)
         else {
             continue;
         };
@@ -742,7 +808,7 @@ pub fn resolve(
             &format!("audio[{}]", i),
             base_dir,
             probe,
-            duration,
+            &clock,
             &mut issues,
         ) {
             audio.push(layer);
@@ -760,7 +826,7 @@ pub fn resolve(
             "effect",
             &mut issues,
         );
-        let w = window(&path, e.from, e.to, e.length, duration, &mut issues);
+        let w = window(&path, e.from, e.to, e.length, &clock, &mut issues);
         if let (Some(kind), Some((start, length))) = (kind, w) {
             effects.push(Effect {
                 kind,
@@ -1105,6 +1171,7 @@ fn resolve_clip(
         return None;
     }
     Some(Clip {
+        id: None,
         input,
         length,
         fit,
@@ -1203,12 +1270,7 @@ fn resolve_zoom(
     out
 }
 
-fn resolve_text(
-    t: TextSpec,
-    path: &str,
-    duration: Duration,
-    issues: &mut Vec<Issue>,
-) -> Option<Text> {
+fn resolve_text(t: TextSpec, path: &str, clock: &Clock, issues: &mut Vec<Issue>) -> Option<Text> {
     let before = issues.len();
     if t.text.trim().is_empty() {
         issues.push(Issue::new(
@@ -1218,7 +1280,7 @@ fn resolve_text(
             "Give it something to say.",
         ));
     }
-    let w = window(path, t.from, t.to, t.length, duration, issues);
+    let w = window(path, t.from, t.to, t.length, clock, issues);
     let preset = lookup(
         PRESETS,
         t.preset.as_deref().unwrap_or("title"),
@@ -1283,11 +1345,14 @@ fn resolve_audio(
     path: &str,
     base_dir: &Path,
     probe: &dyn Fn(&Path) -> Result<MediaInfo, String>,
-    duration: Duration,
+    clock: &Clock,
     issues: &mut Vec<Issue>,
 ) -> Option<AudioLayer> {
     let before = issues.len();
-    let at = time(a.at.as_ref(), &format!("{}.at", path), issues).unwrap_or(Duration::ZERO);
+    let duration = clock.duration;
+    let at = clock
+        .time(a.at.as_ref(), &format!("{}.at", path), issues)
+        .unwrap_or(Duration::ZERO);
     let from = time(a.from.as_ref(), &format!("{}.from", path), issues).unwrap_or(Duration::ZERO);
     let to = time(a.to.as_ref(), &format!("{}.to", path), issues);
     let length = time(a.length.as_ref(), &format!("{}.length", path), issues);
@@ -1438,11 +1503,14 @@ fn window(
     from: Option<TimeSpec>,
     to: Option<TimeSpec>,
     length: Option<TimeSpec>,
-    duration: Duration,
+    clock: &Clock,
     issues: &mut Vec<Issue>,
 ) -> Option<(Duration, Duration)> {
-    let start = time(from.as_ref(), &format!("{}.from", path), issues).unwrap_or(Duration::ZERO);
-    let to = time(to.as_ref(), &format!("{}.to", path), issues);
+    let duration = clock.duration;
+    let start = clock
+        .time(from.as_ref(), &format!("{}.from", path), issues)
+        .unwrap_or(Duration::ZERO);
+    let to = clock.time(to.as_ref(), &format!("{}.to", path), issues);
     let length = time(length.as_ref(), &format!("{}.length", path), issues);
     let end = match (to, length) {
         (Some(_), Some(_)) => {
@@ -1481,6 +1549,94 @@ fn window(
         return None;
     }
     Some((start, end.min(duration) - start))
+}
+
+/// The rendered video's clock, for times that may refer to clips.
+struct Clock<'a> {
+    duration: Duration,
+    /// Every clip's `id`, in order.
+    ids: &'a [Option<String>],
+    /// Every clip's start and end; `None` while any part of the timeline
+    /// is broken, when the clock cannot be worked out.
+    spans: Option<Vec<(Duration, Duration)>>,
+}
+
+impl Clock<'_> {
+    /// A time on the rendered video: a plain time, or `"end"` or
+    /// `"<clip id>.start"`/`".end"`, optionally followed by `+` or `-` and a time.
+    fn time(
+        &self,
+        value: Option<&TimeSpec>,
+        path: &str,
+        issues: &mut Vec<Issue>,
+    ) -> Option<Duration> {
+        let Some(TimeSpec::Text(text)) = value else {
+            return time(value, path, issues);
+        };
+        let text = text.trim();
+        // The sign right after the anchor: a '-' inside an id (`my-clip.start`,
+        // `end-card.start`) is not the offset's.
+        let signs = || text.match_indices(['+', '-']).map(|(i, _)| i);
+        let split = signs()
+            .find(|&i| {
+                text[..i].trim_end().ends_with(".start") || text[..i].trim_end().ends_with(".end")
+            })
+            .or_else(|| signs().find(|&i| text[..i].trim_end() == "end"));
+        let (base, offset) = split.map_or((text, ""), |i| text.split_at(i));
+        let anchor = match base.trim_end().rsplit_once('.') {
+            // Unknown while the timeline is broken; that error is reported.
+            None if base.trim_end() == "end" => self.spans.as_ref().map(|_| self.duration),
+            Some((id, edge @ ("start" | "end"))) => {
+                let Some(k) = self.ids.iter().position(|x| x.as_deref() == Some(id)) else {
+                    let known: Vec<&str> = self.ids.iter().flatten().map(String::as_str).collect();
+                    issues.push(Issue::new(
+                        "unknown_clip_id",
+                        path,
+                        format!("No clip has the id '{}'.", id),
+                        if known.is_empty() {
+                            "Add \"id\" to the clip this time refers to.".to_string()
+                        } else {
+                            format!("Clip ids: {}.", known.join(", "))
+                        },
+                    ));
+                    return None;
+                };
+                let (start, end) = self.spans.as_ref()?[k];
+                Some(if edge == "start" { start } else { end })
+            }
+            _ => None,
+        };
+        let Some(anchor) = anchor else {
+            return if base.trim_end() == "end" {
+                None
+            } else {
+                time(value, path, issues)
+            };
+        };
+        if offset.is_empty() {
+            return Some(anchor);
+        }
+        let (sign, rest) = offset.split_at(1);
+        let rest = rest.trim();
+        let delta = rest
+            .parse()
+            .map_or_else(|_| TimeSpec::Text(rest.to_string()), TimeSpec::Seconds);
+        let delta = time(Some(&delta), path, issues)?;
+        let at = if sign == "+" {
+            Some(anchor + delta)
+        } else {
+            anchor.checked_sub(delta)
+        };
+        if at.is_none() {
+            issues.push(Issue::new(
+                "invalid_time",
+                path,
+                format!("'{}' is before the start of the video.", text),
+                "Subtract less, or refer to a later clip.",
+            ));
+        }
+        at
+    }
 }
 
 fn time(value: Option<&TimeSpec>, path: &str, issues: &mut Vec<Issue>) -> Option<Duration> {
@@ -1619,6 +1775,62 @@ mod tests {
         .unwrap();
         assert_eq!(t.duration(), Duration::from_millis(4500));
         assert_eq!((t.width, t.height, t.fps), (1920, 1080, 30));
+    }
+
+    #[test]
+    fn times_can_refer_to_clips_which_meet_in_the_middle_of_a_transition() {
+        let t = resolve_str(
+            r##"{"clips": [
+                {"id": "intro", "color": "#000000", "length": "2s"},
+                {"id": "my-chat", "color": "#111111", "length": "3s",
+                 "transition": {"type": "fade", "length": "1s"}}],
+             "text": [{"text": "Hi", "from": "intro.end", "to": "end-0.5"},
+                      {"text": "Yo", "from": "my-chat.start-250ms", "to": "my-chat.end"}],
+             "audio": [{"sfx": "whoosh", "at": "my-chat.start+0.3"}]}"##,
+        )
+        .unwrap();
+        let ms = |d: Duration| d.as_millis();
+        let spans: Vec<_> = t
+            .spans()
+            .iter()
+            .map(|s| (ms(s.0), ms(s.1), ms(s.2), ms(s.3)))
+            .collect();
+        assert_eq!(spans, [(0, 1500, 0, 2000), (1500, 4000, 1000, 4000)]);
+        assert_eq!((ms(t.texts[0].start), ms(t.texts[0].length)), (1500, 2000));
+        assert_eq!((ms(t.texts[1].start), ms(t.texts[1].length)), (1250, 2750));
+        assert_eq!(ms(t.audio[0].at), 1800);
+
+        assert_eq!(
+            codes(
+                r##"{"clips": [{"id": "a", "color": "#000000", "length": "2s"},
+                               {"id": "a", "color": "#000000", "length": "2s"},
+                               {"id": "end", "color": "#000000", "length": "2s"}],
+                     "text": [{"text": "x", "from": "b.start"}]}"##
+            ),
+            ["duplicate_clip_id", "invalid_clip_id", "unknown_clip_id"]
+        );
+        assert_eq!(
+            codes(
+                r##"{"clips": [{"id": "a", "color": "#000000", "length": "2s"}],
+                     "text": [{"text": "x", "from": "b.start"}, {"text": "y", "from": "a.start-1s"}]}"##
+            ),
+            ["unknown_clip_id", "invalid_time"]
+        );
+        // A broken timeline still names a bad id, and "end" does not overflow.
+        assert_eq!(
+            codes(
+                r##"{"font": "a,b", "clips": [{"id": "end-card", "color": "#000000", "length": "2s"}],
+                     "text": [{"text": "x", "from": "chta.start"}, {"text": "y", "from": "end+0.5", "length": 1},
+                              {"text": "z", "from": "end", "length": 1}]}"##
+            ),
+            ["invalid_font", "unknown_clip_id"]
+        );
+        let t = resolve_str(
+            r##"{"clips": [{"id": "end-card", "color": "#000000", "length": "2s"}],
+                 "text": [{"text": "x", "from": "end-card.start + 0.5", "to": "end - 0.5s"}]}"##,
+        )
+        .unwrap();
+        assert_eq!((ms(t.texts[0].start), ms(t.texts[0].length)), (500, 1000));
     }
 
     #[test]

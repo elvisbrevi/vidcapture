@@ -184,6 +184,10 @@ vidcapture zoom demo.mp4 --from 12s --to 20s   # auto-zoom keyframes to paste
   plays a video clip faster or slower, e.g. 3 to skim through typing. A clip's
   `transition` (fade, fadeblack, wipeleft, slideup, circleopen, pixelize,
   zoomin, …) overlaps it with the clip before.
+- **Times tied to clips**: give a clip an `id` and place anything on it:
+  `"from": "chat.start+0.3"`, `"to": "chat.end"`, `"at": "end-1s"`. A clip
+  starts and ends in the middle of its transitions, so texts on consecutive
+  clips meet without overlapping. `--check` lists each clip's start and end.
 - **Text presets**: `hero`, `title`, `subtitle`, `lower-third`, `caption`,
   `kicker`. **Animations**: `fade`, `pop`, `slide-up`, `slide-left`,
   `typewriter`, `glitch`, `focus`, `zoom-out`, `none`. Override `position`,
