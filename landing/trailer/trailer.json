@@ -1,0 +1,333 @@
+{
+  "size": "1920x1080",
+  "snap_to_beats": true,
+  "font": "Inter",
+  "fonts": [
+    "../../examples/launch/fonts/Inter-Bold.otf"
+  ],
+  "background": {
+    "gradient": [
+      "#0e0f11",
+      "#3a1512"
+    ],
+    "angle": 135
+  },
+  "frame": {
+    "titlebar": "macos",
+    "border": "#ffffff@0.12"
+  },
+  "clips": [
+    {
+      "id": "hook",
+      "source": "terminal.mp4",
+      "from": "15.6s",
+      "to": "19.8s",
+      "volume": 0,
+      "speed": 1.4,
+      "cursor": "none",
+      "zoom": [
+        {
+          "at": 0,
+          "over": "1s",
+          "scale": 1.6,
+          "center": [
+            0.33,
+            0.52
+          ]
+        }
+      ]
+    },
+    {
+      "id": "name",
+      "color": "#120c0d",
+      "length": "2.8s",
+      "transition": {
+        "type": "fadeblack",
+        "length": "400ms"
+      }
+    },
+    {
+      "id": "cut",
+      "source": "terminal.mp4",
+      "from": "1.2s",
+      "to": "6s",
+      "volume": 0,
+      "cursor": "none",
+      "speed": [
+        {
+          "at": 0,
+          "rate": 3
+        },
+        {
+          "at": "2.5s",
+          "rate": 1
+        }
+      ],
+      "zoom": [
+        {
+          "at": 0,
+          "over": "0.8s",
+          "scale": 1.5,
+          "center": [
+            0.38,
+            0.3
+          ]
+        }
+      ],
+      "transition": {
+        "type": "zoomin",
+        "length": "400ms"
+      }
+    },
+    {
+      "id": "label",
+      "source": "terminal.mp4",
+      "from": "6s",
+      "to": "12s",
+      "volume": 0,
+      "cursor": "none",
+      "speed": [
+        {
+          "at": 0,
+          "rate": 3
+        },
+        {
+          "at": "3.6s",
+          "rate": 1
+        }
+      ],
+      "zoom": [
+        {
+          "at": 0,
+          "over": "0.5s",
+          "scale": 1.5,
+          "center": [
+            0.36,
+            0.3
+          ]
+        },
+        {
+          "at": "0.6s",
+          "over": "0.7s",
+          "scale": 1.5,
+          "center": [
+            0.6,
+            0.3
+          ]
+        },
+        {
+          "at": "1.5s",
+          "over": "0.6s",
+          "scale": 1.5,
+          "center": [
+            0.42,
+            0.33
+          ]
+        }
+      ],
+      "transition": {
+        "type": "wipeleft",
+        "length": "300ms"
+      }
+    },
+    {
+      "id": "render",
+      "source": "terminal.mp4",
+      "from": "12.4s",
+      "to": "20s",
+      "volume": 0,
+      "cursor": "none",
+      "speed": [
+        {
+          "at": 0,
+          "rate": 4
+        },
+        {
+          "at": "3.3s",
+          "rate": 1.5
+        }
+      ],
+      "zoom": [
+        {
+          "at": 0,
+          "over": "0.8s",
+          "scale": 1.3,
+          "center": [
+            0.45,
+            0.45
+          ]
+        }
+      ],
+      "transition": {
+        "type": "wipeleft",
+        "length": "300ms"
+      }
+    },
+    {
+      "id": "web",
+      "source": "web.mp4",
+      "from": "0.8s",
+      "to": "8.4s",
+      "volume": 0,
+      "speed": 1.3,
+      "zoom": "auto",
+      "transition": {
+        "type": "fade",
+        "length": "400ms"
+      }
+    },
+    {
+      "id": "cta",
+      "color": "#120c0d",
+      "length": "3.2s",
+      "transition": {
+        "type": "fadeblack",
+        "length": "400ms"
+      }
+    }
+  ],
+  "text": [
+    {
+      "text": "Trailers from **JSON**",
+      "from": "hook.start+0.2",
+      "to": "hook.end",
+      "preset": "title",
+      "position": "bottom",
+      "animate": "words",
+      "highlight": "#ff453a",
+      "shadow": {
+        "blur": 14,
+        "offset": [
+          0,
+          8
+        ]
+      }
+    },
+    {
+      "text": "NEW IN 0.14",
+      "from": "name.start+0.1",
+      "to": "name.end",
+      "preset": "badge",
+      "radius": 1000,
+      "animate": "pop",
+      "accent": "#ff453a",
+      "sfx": "auto"
+    },
+    {
+      "text": "Introducing\nvidcapture **0.14**",
+      "from": "name.start+0.3",
+      "to": "name.end",
+      "preset": "split",
+      "case": "upper",
+      "animate": "mask-reveal",
+      "exit": "blur",
+      "highlight": "#ff453a"
+    },
+    {
+      "text": "Cut any range",
+      "from": "cut.start+0.3",
+      "to": "cut.end",
+      "preset": "lower-third",
+      "radius": 14,
+      "animate": "slide-left",
+      "accent": "#ff453a"
+    },
+    {
+      "text": "Caption in one line",
+      "from": "label.start+0.3",
+      "to": "label.end",
+      "preset": "lower-third",
+      "radius": 14,
+      "animate": "slide-left",
+      "accent": "#ff453a"
+    },
+    {
+      "text": "MP4, GIF, web, poster",
+      "from": "render.start+0.3",
+      "to": "render.end",
+      "preset": "lower-third",
+      "radius": 14,
+      "animate": "slide-left",
+      "accent": "#ff453a"
+    },
+    {
+      "text": "Cursor and clicks, redrawn",
+      "from": "web.start+0.3",
+      "to": "web.end",
+      "preset": "lower-third",
+      "radius": 14,
+      "animate": "slide-left",
+      "accent": "#ff453a"
+    },
+    {
+      "text": "vidcapture",
+      "from": "cta.start+0.2",
+      "to": "end",
+      "preset": "title",
+      "animate": "focus",
+      "weight": "bold"
+    },
+    {
+      "text": "cargo install vidcapture",
+      "from": "cta.start+0.6",
+      "to": "end",
+      "preset": "subtitle",
+      "animate": "chars-up"
+    }
+  ],
+  "audio": [
+    {
+      "sfx": "beat",
+      "bpm": 120,
+      "volume": 0.35,
+      "fade_out": 1
+    },
+    {
+      "sfx": "hit",
+      "at": 0
+    },
+    {
+      "sfx": "riser",
+      "at": "name.start-0.4",
+      "length": 0.6
+    },
+    {
+      "sfx": "whoosh",
+      "at": "cut.start-0.3"
+    },
+    {
+      "sfx": "whoosh",
+      "at": "web.start-0.3"
+    },
+    {
+      "sfx": "boom",
+      "at": "cta.start+0.2"
+    }
+  ],
+  "effects": [
+    {
+      "type": "zoom-punch",
+      "from": "name.start+0.3",
+      "length": 0.35,
+      "sfx": "auto"
+    },
+    {
+      "type": "motion-blur",
+      "from": "cut.start",
+      "length": 0.4,
+      "strength": 0.6
+    },
+    {
+      "type": "flash",
+      "from": "cta.start+0.2",
+      "length": 0.3
+    },
+    {
+      "type": "light-leak",
+      "from": "cta.start+0.2",
+      "length": 1.6,
+      "strength": 0.45,
+      "fade_out": 0.5
+    }
+  ]
+}

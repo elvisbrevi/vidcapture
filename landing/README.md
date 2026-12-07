@@ -13,6 +13,7 @@ Plain HTML, CSS and a few lines of JavaScript — no framework, no build step.
 | `public/404.html` | Served for unknown paths (`not_found_handling = "404-page"`). |
 | `public/_headers` | Security and cache headers. |
 | `wrangler.toml` | Worker config: serves `public/` as static assets, no Worker script. |
+| `trailer/` | Source of `public/trailer.mp4`: the timeline, the footage recorded with `vidcapture start --log-input`, and the README's GIF. Re-render from that folder with `rm trailer.gif && vidcapture render trailer.json --gif` (renders never overwrite), then move `trailer.mp4` to `public/` and save a title frame as `public/trailer.jpg`. |
 
 ## Local preview
 

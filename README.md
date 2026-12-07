@@ -10,7 +10,11 @@ Record your screen and audio from the terminal. Stop it with one key. Cut a
 precise range out of the result, caption it, and turn it into a launch trailer,
 without opening an editor.
 
-[Watch a trailer rendered by `vidcapture render`](https://vidcapture.elvisbrevi.cl/#render).
+[![The vidcapture 0.14 trailer, rendered by `vidcapture render`](landing/trailer/trailer.gif)](https://vidcapture.elvisbrevi.cl/#render)
+
+*Made with vidcapture itself: recorded with `start --log-input`, rendered
+from [one timeline](landing/trailer/trailer.json). Click it for the full
+video with sound.*
 
 ```
 $ vidcapture start
@@ -250,7 +254,9 @@ vidcapture beats music.mp3                 # {"bpm": 128, "first_beat": 0.42}
   centered in the bar.
 
 [`examples/launch`](examples/launch) is a framed launch trailer built from a
-9-second recording: `vidcapture render examples/launch/trailer.json`.
+9-second recording: `vidcapture render examples/launch/trailer.json`. The
+website's trailer and this README's GIF come from
+[`landing/trailer`](landing/trailer) ([how to re-render](landing/README.md)).
 
 Text needs ffmpeg with libass (Homebrew's `ffmpeg-full` on macOS, as for
 `label`). The renderer's design is in
