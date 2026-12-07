@@ -177,7 +177,8 @@ fn resolve_auto_zoom(timeline: &mut Timeline, verbose: bool) -> anyhow::Result<(
                     zoom::fit_to_rect(&mut clip.zoom, rect, frame);
                     // The window is smaller than the frame: zoom in that much
                     // further to show the footage as closely; zoom out to 1.
-                    let grow = frame.0 as f64 / win.w as f64;
+                    let grow = (frame.0 as f64 / win.w as f64)
+                        .min(frame.1 as f64 / (win.h + win.bar) as f64);
                     for k in clip.zoom.iter_mut().filter(|k| k.scale > 1.0) {
                         k.scale = (k.scale * grow).min(6.0);
                     }

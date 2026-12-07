@@ -1072,7 +1072,20 @@ fn resolve_backdrop(fill: FillSpec, base_dir: &Path, issues: &mut Vec<Issue>) ->
         let parsed: Vec<_> = list
             .iter()
             .enumerate()
-            .filter_map(|(i, c)| ass_color(c, &format!("{}[{}]", path, i), issues))
+            .filter_map(|(i, c)| {
+                let path = format!("{}[{}]", path, i);
+                let color = ass_color(c, &path, issues)?;
+                if color.alpha != 0 {
+                    issues.push(Issue::new(
+                        "invalid_color",
+                        path,
+                        format!("'{}' is transparent; a background is opaque.", c),
+                        "Drop the @alpha suffix.",
+                    ));
+                    return None;
+                }
+                Some(color)
+            })
             .collect();
         (parsed.len() == list.len() && (2..=8).contains(&list.len())).then_some(parsed)
     };
@@ -1974,7 +1987,7 @@ fn color(value: &str, path: &str, issues: &mut Vec<Issue>) -> String {
 fn ass_color(value: &str, path: &str, issues: &mut Vec<Issue>) -> Option<AssColor> {
     let parsed = parse_ass_color(value);
     if parsed.is_none() {
-        issues.push(Issue::new("invalid_color", path, format!("Invalid text color '{}'.", value), "Text colors are #RRGGBB, optionally with an alpha suffix (\"#FFFFFF@0.8\"), or white/black."));
+        issues.push(Issue::new("invalid_color", path, format!("Invalid color '{}'.", value), "Text, gradient and border colors are #RRGGBB, optionally with an alpha suffix (\"#FFFFFF@0.8\"), or white/black."));
     }
     parsed
 }

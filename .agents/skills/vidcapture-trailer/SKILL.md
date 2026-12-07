@@ -16,6 +16,8 @@ look at a preview, and render.
    For a screen recording, run `vidcapture zoom FILE --from A --to B` on each
    range you plan to use: it prints zoom keyframes that follow the cursor and
    typing, ready to paste into that clip's `zoom` (or write `"zoom": "auto"`).
+   Its centers are for an unframed clip; under a `frame`, use `"zoom": "auto"`,
+   which maps them into the window.
    Watch the footage's key moments as frames when you cannot tell what is
    on screen: `ffmpeg -ss 12 -i FILE -frames:v 1 -update 1 frame.png`.
 2. **Plan the beats before writing JSON.** Write a short beat sheet: second by

@@ -249,8 +249,17 @@ fn framed(
         )
     };
 
+    // An unknown size gets the frame's aspect: fit inside it rather than stretch.
+    let fit = if source.is_some() {
+        String::new()
+    } else {
+        format!(
+            ":force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2",
+            win.w, win.h
+        )
+    };
     let mut window_chain = format!(
-        "[{k}:v]{speed}scale={}:{},fps={fps},format=yuv420p",
+        "[{k}:v]{speed}scale={}:{}{fit},fps={fps},format=yuv420p",
         win.w, win.h
     );
     if win.bar > 0 {

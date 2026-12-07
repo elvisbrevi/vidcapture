@@ -10,7 +10,7 @@
     "clockTime": { "type": ["number", "string"], "description": "A time on the rendered video: seconds, a timespec, \"end\", or a clip's \"<id>.start\" / \"<id>.end\", each optionally followed by +/- a time (\"chat.start+0.3\", \"end-0.5s\"). A clip starts and ends in the middle of its transitions; `--check` lists every clip's start and end." },
     "color": { "type": "string", "description": "#RRGGBB with an optional @alpha (\"#000000@0.6\"). ffmpeg color names also work for bars and backgrounds." },
     "frame": {
-      "description": "\"window\" (the defaults below), \"none\", or a window with its own settings. The window takes the footage's aspect ratio, as large as fits inside the padding. Zoom moves the whole picture, window and background together: a scale of about 1.2 fills the frame with the window.",
+      "description": "\"window\" (the defaults below), \"none\", or a window with its own settings. The window takes the footage's aspect ratio, as large as fits inside the padding; a framed clip's `fit` is ignored. Zoom moves the whole picture, window and background together: a scale of about 1.2 fills the frame with the window.",
       "oneOf": [
         { "enum": ["window", "none"] },
         {
@@ -29,7 +29,7 @@
                 "offset": { "type": "array", "items": { "type": "integer", "minimum": -200, "maximum": 200 }, "minItems": 2, "maxItems": 2, "description": "[x, y] in pixels. Default [0, 24]." }
               }
             },
-            "border": { "$ref": "#/$defs/color", "description": "Thin line around the window, e.g. \"#ffffff@0.12\". Default none." },
+            "border": { "type": "string", "description": "Thin line around the window: #RRGGBB with an optional @alpha, e.g. \"#ffffff@0.12\". Default none." },
             "titlebar": { "enum": ["macos", "plain"], "description": "A dark title bar above the footage, with macOS's three buttons or plain; for recordings of a kiosk or --app window, which have none." }
           }
         }
@@ -47,9 +47,9 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "gradient": { "type": "array", "items": { "$ref": "#/$defs/color" }, "minItems": 2, "maxItems": 8, "description": "Colors evenly spread along `angle`, e.g. [\"#1e1b2e\", \"#3b1f4a\"]." },
+            "gradient": { "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 8, "description": "Opaque #RRGGBB colors (or white/black) evenly spread along `angle`, e.g. [\"#1e1b2e\", \"#3b1f4a\"]." },
             "angle": { "type": "number", "description": "Gradient direction in CSS degrees: 0 points up, 90 right, 135 (default) toward the bottom right." },
-            "aurora": { "type": "array", "items": { "$ref": "#/$defs/color" }, "minItems": 2, "maxItems": 8, "description": "A gradient of these colors that turns slowly through the whole video. Needs ffmpeg 4.4 or newer." },
+            "aurora": { "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 8, "description": "Opaque #RRGGBB colors: a gradient of these colors that turns slowly through the whole video. Needs ffmpeg 4.4 or newer." },
             "image": { "type": "string", "description": "Image file, scaled to cover the frame." }
           }
         }
