@@ -292,11 +292,12 @@ are in `vidcapture help`.
 vidcapture is built to be driven by an agent from a user's request ("record
 30 seconds and caption the intro"):
 
-- **`--json`** on `start`, `cut`, `label`, `render`, and `zoom` prints one result object on stdout:
+- **`--json`** on `start`, `cut`, `label`, `render`, `zoom` and `beats` prints one result object on stdout:
   `{"ok": true, "command": "cut", "output": "talk_cut.mp4", "outputs": ["talk_cut.mp4"], "warnings": []}`,
   or `{"ok": false, ..., "error": "..."}` with exit code 1. Usage errors exit 2.
   `outputs` lists every file written (a render with `--variants`, `--web`,
   `--gif`, `--webm` or `--poster` writes several); `output` is the first.
+  `zoom` and `beats` put their keyframes or tempo under `result`.
 - **Stop without a keyboard** — write `s` to `start`'s stdin, or on macOS and
   Linux send it `SIGINT`/`SIGTERM`. Either way ffmpeg finalizes a playable MP4
   and the result is printed.

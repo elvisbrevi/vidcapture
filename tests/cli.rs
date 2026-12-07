@@ -758,7 +758,8 @@ fn render_check_flags_low_contrast_and_a_flat_first_frame() {
           "clips": [{"source": "red.mp4"}, {"color": "#ffffff", "length": 3}],
           "text": [
             {"text": "White", "position": "center", "from": 2, "length": 1.5},
-            {"text": "Dark", "position": "top", "color": "#111111", "from": 3.5, "length": 1.5}
+            {"text": "Dark", "position": "top", "color": "#111111", "from": 3.5, "length": 1.5},
+            {"text": "Gone", "position": "bottom", "offset": [0, 0.3], "from": 0.2, "length": 1.5}
           ]
         }"##,
     )
@@ -783,6 +784,7 @@ fn render_check_flags_low_contrast_and_a_flat_first_frame() {
     assert_eq!(
         codes,
         vec![
+            ("outside_safe_zone".to_string(), "text[2]".to_string()),
             ("flat_first_frame".to_string(), "clips[0]".to_string()),
             ("low_contrast".to_string(), "text[0]".to_string())
         ],

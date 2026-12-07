@@ -12,7 +12,8 @@ const HOP: usize = 128;
 /// Tempos tried, in tenths of a bpm.
 const TEMPOS: std::ops::RangeInclusive<u32> = 700..=1800;
 
-pub fn run(args: BeatsArgs) -> anyhow::Result<()> {
+/// `{"bpm", "first_beat"}` for the music's audio layer.
+pub fn run(args: BeatsArgs) -> anyhow::Result<serde_json::Value> {
     if !args.source.is_file() {
         anyhow::bail!("Source file not found: {}", args.source.display());
     }
@@ -50,14 +51,10 @@ pub fn run(args: BeatsArgs) -> anyhow::Result<()> {
             args.source.display()
         );
     };
-    println!(
-        "{}",
-        serde_json::json!({
-            "bpm": (bpm * 10.0).round() / 10.0,
-            "first_beat": (first * 1000.0).round() / 1000.0,
-        })
-    );
-    Ok(())
+    Ok(serde_json::json!({
+        "bpm": (bpm * 10.0).round() / 10.0,
+        "first_beat": (first * 1000.0).round() / 1000.0,
+    }))
 }
 
 /// Tempo and the time of the first beat: the grid of beats whose onsets

@@ -251,7 +251,8 @@ fn render_one(
     Ok(())
 }
 
-pub fn run_zoom(args: ZoomArgs) -> anyhow::Result<()> {
+/// The keyframes, as JSON for a clip's `zoom`.
+pub fn run_zoom(args: ZoomArgs) -> anyhow::Result<serde_json::Value> {
     if !args.source.is_file() {
         anyhow::bail!("Source file not found: {}", args.source.display());
     }
@@ -291,11 +292,7 @@ pub fn run_zoom(args: ZoomArgs) -> anyhow::Result<()> {
             .0
         }
     };
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&zoom::keys_to_json(&keys)).expect("keys are JSON")
-    );
-    Ok(())
+    Ok(zoom::keys_to_json(&keys))
 }
 
 /// Width of the frames `--check` samples: plenty to judge brightness.
@@ -397,11 +394,11 @@ fn picture_warnings(t: &Timeline) -> Vec<Issue> {
             (x0 / w * sw as f64).max(0.0) as usize,
             (y0 / h * sh as f64).max(0.0) as usize,
         );
-        let cx1 = ((x1 / w * sw as f64).ceil() as usize).clamp(cx0 + 1, sw as usize);
-        let cy1 = ((y1 / h * sh as f64).ceil() as usize).clamp(cy0 + 1, sh as usize);
         if cx0 >= sw as usize || cy0 >= sh as usize {
             continue;
         }
+        let cx1 = ((x1 / w * sw as f64).ceil() as usize).clamp(cx0 + 1, sw as usize);
+        let cy1 = ((y1 / h * sh as f64).ceil() as usize).clamp(cy0 + 1, sh as usize);
         let pixels = frame(at);
         let under: Vec<f64> = (cy0..cy1)
             .flat_map(|y| (cx0..cx1).map(move |x| (x, y)))

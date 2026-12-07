@@ -132,8 +132,11 @@ reading frames or levels back, not by reading the filter docs.
   180 and every phase by the mean onset on its grid, weighted toward 120 bpm
   so half and double tempo do not win ties.
 - `snap_to_beats` runs after the timeline resolves, on absolute times:
-  each cut moves by changing the clip before it, and everything after the
-  cut moves with it (so relative times stay relative), then starts snap.
+  each cut moves by changing the clip before it, and everything from the
+  earlier of the old cut and the beat moves with it (so relative times stay
+  relative and nothing in between is squeezed to zero); beds and songs that
+  reached the end are stretched to the new end. Then starts snap; a riser
+  lands its end, and a `text[i].sfx` cue follows its owner's move only.
 
 ## Picture checks
 

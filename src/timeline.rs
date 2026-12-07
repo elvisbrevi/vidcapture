@@ -1534,6 +1534,19 @@ fn nearest_beat(grid: (f64, f64), t: Duration) -> Option<Duration> {
 /// its end on the beat.
 fn snap_to_beats(t: &mut Timeline, grid: (f64, f64), audio_paths: &[String]) {
     let grid_layer = t.audio.iter().position(|a| a.beats.is_some());
+    // Beds and songs that played to the end keep playing to the new end.
+    let old_end = t.duration();
+    let to_end: Vec<bool> = t
+        .audio
+        .iter()
+        .map(|a| {
+            a.at + a.length == old_end
+                && matches!(
+                    a.input,
+                    AudioInput::File { .. } | AudioInput::Sfx(Sfx::Beat)
+                )
+        })
+        .collect();
     for i in 0..t.clips.len().saturating_sub(1) {
         let cut = t.spans()[i].1;
         let Some(beat) = nearest_beat(grid, cut) else {
@@ -1549,8 +1562,11 @@ fn snap_to_beats(t: &mut Timeline, grid: (f64, f64), audio_paths: &[String]) {
             continue;
         }
         t.clips[i].length = length;
+        // Anything from the earlier of the old cut and the beat on moves
+        // with the cut, so nothing is left between them squeezed to nothing.
+        let from = cut.min(beat);
         let moved = |start: &mut Duration, len: &mut Duration, stretch: bool| {
-            if *start >= cut {
+            if *start >= from {
                 *start = (*start + beat).saturating_sub(cut);
             } else if stretch && *start + *len >= cut {
                 *len = (*len + beat).saturating_sub(cut);
@@ -1574,6 +1590,9 @@ fn snap_to_beats(t: &mut Timeline, grid: (f64, f64), audio_paths: &[String]) {
     }
 
     let end = t.duration();
+    for (x, _) in t.audio.iter_mut().zip(&to_end).filter(|(_, e)| **e) {
+        x.length = end.saturating_sub(x.at);
+    }
     let snap = |path: String,
                 start: &mut Duration,
                 len: &mut Duration,
@@ -1626,6 +1645,17 @@ fn snap_to_beats(t: &mut Timeline, grid: (f64, f64), audio_paths: &[String]) {
                 t.snapped.push((path, x.at, at));
                 x.at = at;
             }
+            x.length = x.length.min(end.saturating_sub(x.at));
+        } else if let Some(&(_, _, to)) = audio_paths[k]
+            .strip_suffix(".sfx")
+            .and_then(|owner| t.snapped.iter().find(|m| m.0 == format!("{owner}.from")))
+        {
+            // A text's or effect's own sound goes where it went.
+            t.snapped.push((path, x.at, to));
+            x.at = to;
+            x.length = x.length.min(end.saturating_sub(x.at));
+        } else if audio_paths[k].ends_with(".sfx") {
+            x.length = x.length.min(end.saturating_sub(x.at));
         } else {
             snap(path, &mut x.at, &mut x.length, false, &mut t.snapped);
         }
@@ -3323,6 +3353,27 @@ mod tests {
             ),
             vec!["no_auto_sfx", "invalid_sfx", "invalid_bpm", "invalid_bpm"]
         );
+    }
+
+    #[test]
+    fn snapping_keeps_short_items_beds_and_cues_whole() {
+        // 120 bpm. Cut a moves 2.05s -> 2s, cut b 3.4s -> 3.5s: the video
+        // grows from 4.45s to 4.5s.
+        let t = resolve_str(r##"{"snap_to_beats":true,
+            "clips":[{"id":"a","color":"#000000","length":2.05},{"color":"#ffffff","length":1.4},{"color":"#000000","length":1}],
+            "text":[{"text":"x","from":"a.end-0.03","to":"a.end"},
+                    {"text":"y","from":1.4,"length":0.05,"sfx":"pop"}],
+            "audio":[{"sfx":"beat"}]}"##)
+        .unwrap();
+        assert_eq!(t.duration().as_millis(), 4500);
+        // Moved with the cut instead of squeezed to nothing.
+        let x = &t.texts[0];
+        assert_eq!((x.start.as_millis(), x.length.as_millis()), (1970, 30));
+        // The bed still plays to the end.
+        assert_eq!(t.audio[0].length.as_millis(), 4500);
+        // The beat at 1.5s is past the text's end: neither it nor its pop move.
+        assert_eq!(t.texts[1].start.as_millis(), 1400);
+        assert_eq!(t.audio[1].at.as_millis(), 1400);
     }
 
     #[test]

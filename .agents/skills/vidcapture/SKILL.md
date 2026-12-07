@@ -38,7 +38,8 @@ With `--json`, the last line on stdout is one object:
   `start -e`, it is a glob (`…_seg*.mp4`) matching every segment.
   `outputs` lists every file written; `render` writes several with
   `--variants 1920x1080,1080x1920`, `--web`, `--gif`, `--webm` or
-  `--poster <TIME>`, and `output` is the first of them.
+  `--poster <TIME>`, and `output` is the first of them. `zoom` and `beats`
+  give their keyframes or `{"bpm", "first_beat"}` under `result`.
 - Exit code `1` with `ok: false`: `error` says what went wrong and how to fix
   it (e.g. the command that installs ffmpeg). Nothing partial is left behind;
   a `render` that already finished some of its files keeps them and names
