@@ -17,7 +17,10 @@ look at a preview, and render.
    range you plan to use: it prints zoom keyframes that follow the cursor and
    typing, ready to paste into that clip's `zoom` (or write `"zoom": "auto"`).
    Its centers are for an unframed clip; under a `frame`, use `"zoom": "auto"`,
-   which maps them into the window.
+   which maps them into the window. When `vidcapture zoom` prints `[]` (a
+   page switch or scroll, nothing small to follow), write
+   `"zoom": {"auto": true, "fallback": "center-of-change"}` so the shot still
+   moves: a slow push from 1 to 1.15 over the clip.
    Watch the footage's key moments as frames when you cannot tell what is
    on screen: `ffmpeg -ss 12 -i FILE -frames:v 1 -update 1 frame.png`.
 2. **Plan the beats before writing JSON.** Write a short beat sheet: second by

@@ -81,6 +81,16 @@
             "oneOf": [
               { "const": "auto" },
               {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["auto"],
+                "description": "Auto-zoom with options.",
+                "properties": {
+                  "auto": { "const": true },
+                  "fallback": { "const": "center-of-change", "description": "When no activity is found to zoom into, zoom slowly from 1 to 1.15 over the clip toward the center of everything that changed." }
+                }
+              },
+              {
                 "type": "array",
                 "items": {
                   "type": "object",
