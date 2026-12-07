@@ -1,6 +1,7 @@
 {
   "size": "1920x1080",
-  "font": "DejaVu Sans",
+  "font": "Inter",
+  "fonts": ["fonts/Inter-Bold.otf"],
   "background": { "gradient": ["#0f0f14", "#2a1b3d"], "angle": 135 },
   "frame": { "titlebar": "macos", "border": "#ffffff@0.12" },
   "clips": [
@@ -17,14 +18,14 @@
   ],
   "text": [
     { "text": "Trailers from JSON", "from": "hook.start+0.3", "to": "hook.end",
-      "preset": "lower-third", "animate": "slide-left", "accent": "#7c3aed" },
-    { "text": "NEW IN 0.9", "from": "name.start+0.1", "to": "name.end", "preset": "badge", "animate": "pop", "accent": "#7c3aed" },
+      "preset": "lower-third", "radius": 14, "animate": "slide-left", "accent": "#7c3aed" },
+    { "text": "NEW IN 0.10", "from": "name.start+0.1", "to": "name.end", "preset": "badge", "radius": 1000, "animate": "pop", "accent": "#7c3aed" },
     { "text": "Introducing\nProduct **frames**", "from": "name.start+0.3", "to": "name.end", "preset": "split", "case": "upper",
       "animate": "mask-reveal", "exit": "blur", "highlight": "#a78bfa", "shadow": { "blur": 14, "offset": [0, 10] } },
-    { "text": "Window, shadow, gradient", "from": "demo.start+0.4", "to": "demo.end", "preset": "lower-third",
-      "animate": "slide-left", "accent": "#7c3aed" },
-    { "text": "vidcapture 0.9", "from": "cta.start+0.2", "to": "end", "preset": "title", "animate": "words", "weight": "bold" },
-    { "text": "cargo install vidcapture", "from": "cta.start+0.5", "to": "end", "preset": "subtitle", "animate": "slide-up" }
+    { "text": "Window, shadow, **gradient**", "from": "demo.start+0.4", "to": "demo.end", "preset": "lower-third",
+      "radius": 14, "marker": "#7c3aed", "animate": "slide-left", "accent": "#1e1830" },
+    { "text": "vidcapture 0.10", "from": "cta.start+0.2", "to": "end", "preset": "title", "animate": "words", "weight": "bold" },
+    { "text": "cargo install vidcapture", "from": "cta.start+0.5", "to": "end", "preset": "subtitle", "animate": "chars-up" }
   ],
   "audio": [
     { "sfx": "riser", "at": "name.start-0.2", "length": 0.6 },

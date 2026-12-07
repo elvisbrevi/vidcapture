@@ -105,6 +105,15 @@ look at a preview, and render.
 each step; `"zoom": "auto"` on screen recordings; `fade` transitions; `click`
 on key clicks; quieter music (`volume` 0.4, `duck: true`).
 
+**Changelog vertical** (`"size": "1080x1920"`), 15–25s, one beat per
+change: a `color` card (or the framed clip of the change) of 2.5–3.5s, a
+pill `badge` with the version at the top (`"radius": 1000`), a `title` of
+2–4 words with `chars-up` and the key word under a `marker`, and the clip
+itself with `fit: "contain"` over a gradient `background` (vertical frames
+leave room above and below for text). Close with a `ticker` caption listing
+the smaller fixes and an end card with the install command. `pop` or `click`
+sfx on each badge, one `whoosh` per change.
+
 **Vertical teaser** (`"size": "1080x1920"`), 10–15s: `fit: "cover"` on
 landscape footage, or keep `contain` with a brand `background`; big `hero`
 text with `position: "top"` or `"bottom"`; fast cuts (1.5–2.5s).
@@ -121,6 +130,12 @@ text with `position: "top"` or `"bottom"`; fast cuts (1.5–2.5s).
   `"highlight": "#e8432e"`.
 - Vary entrances and exits: `words` for a sentence, `mask-reveal` for a name,
   `exit: "slide-down"` or `"blur"` so not everything fades out.
+- With the font file in `fonts` (they measure the text): `"radius": 1000` on
+  a `badge` makes a pill, `"radius": 12` rounds a `lower-third` or
+  `caption`; `"marker": "#7c3aed"` sweeps a highlighter under the
+  `**words**`; `chars-up` raises the letters one by one; `ticker` runs a
+  `caption` across the bottom for the whole text (a news crawl). Without the
+  file `--check` says `needs_font_file`.
 - Over busy footage give white text a `shadow` (`{ "blur": 12, "offset":
   [0, 8] }`) or a `stroke` rather than a box.
 

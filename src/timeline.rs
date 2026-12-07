@@ -155,6 +155,8 @@ pub struct TextSpec {
     pub stroke: Option<StrokeSpec>,
     pub shadow: Option<TextShadowSpec>,
     pub highlight: Option<String>,
+    pub marker: Option<String>,
+    pub radius: Option<f64>,
     pub offset: Option<[f64; 2]>,
     pub exit: Option<String>,
 }
@@ -230,6 +232,8 @@ pub struct Timeline {
     pub font: String,
     /// Font files for the text, loaded besides the installed fonts.
     pub fonts: Vec<PathBuf>,
+    /// The same files read, to measure text.
+    pub faces: Vec<crate::font::Font>,
     pub clips: Vec<Clip>,
     pub texts: Vec<Text>,
     pub bars: Vec<Bar>,
@@ -400,6 +404,10 @@ pub struct Text {
     pub shadow: Option<TextShadow>,
     /// Color of the words written between `**`.
     pub highlight: Option<AssColor>,
+    /// Color of a marker stroke swept behind the words between `**`.
+    pub marker: Option<AssColor>,
+    /// Corner radius in pixels of the box of a boxed preset.
+    pub radius: Option<f64>,
     /// Shift from the anchor, as fractions of the frame.
     pub offset: (f64, f64),
     pub exit: Exit,
@@ -479,6 +487,10 @@ pub enum Animate {
     MaskReveal,
     /// The first number in the text counts up from 0.
     Counter,
+    /// Letters rise in one after another.
+    CharsUp,
+    /// Crosses the frame from right to left for the whole text.
+    Ticker,
 }
 
 /// A color in ASS's byte order: blue, green, red, plus alpha where 0 is
@@ -603,6 +615,8 @@ pub const ANIMATIONS: &[(&str, Animate)] = &[
     ("words", Animate::Words),
     ("mask-reveal", Animate::MaskReveal),
     ("counter", Animate::Counter),
+    ("chars-up", Animate::CharsUp),
+    ("ticker", Animate::Ticker),
 ];
 
 pub const EXITS: &[(&str, Exit)] = &[
@@ -898,7 +912,7 @@ pub fn resolve(
         }
     }
 
-    let mut fonts = Vec::new();
+    let (mut fonts, mut faces) = (Vec::new(), Vec::new());
     for (i, f) in spec.fonts.into_iter().enumerate() {
         let file = base_dir.join(f);
         let ext = file
@@ -923,6 +937,15 @@ pub fn resolve(
                 "Rename one: the fonts are loaded from one folder.",
             ));
         } else {
+            match crate::font::Font::load(&file) {
+                Ok(face) => faces.push(face),
+                Err(e) => issues.push(Issue::new(
+                    "invalid_font_file",
+                    format!("fonts[{}]", i),
+                    format!("Could not read {}: {}.", file.display(), e),
+                    "Use a TrueType or OpenType font file.",
+                )),
+            }
             fonts.push(file);
         }
     }
@@ -950,6 +973,7 @@ pub fn resolve(
             backdrop: None,
             font: String::new(),
             fonts: vec![],
+            faces: vec![],
             clips: clips.clone(),
             texts: vec![],
             bars: vec![],
@@ -969,7 +993,24 @@ pub fn resolve(
 
     let mut texts = Vec::new();
     for (i, t) in spec.text.into_iter().enumerate() {
-        if let Some(t) = resolve_text(t, &format!("text[{}]", i), &clock, &mut issues) {
+        let path = format!("text[{}]", i);
+        if let Some(t) = resolve_text(t, &path, &clock, &mut issues) {
+            let family = t
+                .font
+                .as_deref()
+                .or(font.as_deref())
+                .unwrap_or(DEFAULT_FONT);
+            let measures = t.radius.is_some()
+                || t.marker.is_some()
+                || matches!(t.animate, Animate::CharsUp | Animate::Ticker);
+            if measures && crate::font::face(&faces, family, 400).is_none() {
+                issues.push(Issue::new(
+                    "needs_font_file",
+                    path,
+                    format!("radius, marker, chars-up and ticker measure the text, and no file in `fonts` is the family '{}'.", family),
+                    "Add the font's .ttf or .otf to the timeline's `fonts` and name its family in `font`.",
+                ));
+            }
             texts.push(t);
         }
     }
@@ -1069,6 +1110,7 @@ pub fn resolve(
         backdrop,
         font: font.unwrap_or_else(|| DEFAULT_FONT.to_string()),
         fonts,
+        faces,
         clips,
         texts,
         bars,
@@ -1778,6 +1820,14 @@ fn resolve_text(t: TextSpec, path: &str, clock: &Clock, issues: &mut Vec<Issue>)
             "line_height, size and letter_spacing do not apply to split and stat texts.".into(),
             "Remove them; each line takes its preset's size.",
         );
+        bad(
+            issues,
+            t.marker.is_none() && !matches!(animate, Some(Animate::CharsUp | Animate::Ticker)),
+            "preset",
+            "marker, chars-up and ticker measure one size of text, and split and stat have two."
+                .into(),
+            "Use another preset, or another animation.",
+        );
     }
     bad(
         issues,
@@ -1840,6 +1890,18 @@ fn resolve_text(t: TextSpec, path: &str, clock: &Clock, issues: &mut Vec<Issue>)
             offset: (offset[0], offset[1]),
         })
     });
+    let marker = t
+        .marker
+        .as_deref()
+        .and_then(|c| ass_color(c, &format!("{}.marker", path), issues));
+    let r = t.radius;
+    bad(
+        issues,
+        r.is_none_or(|r| (0.0..=1000.0).contains(&r) && preset.is_none_or(style_is_boxed)),
+        "radius",
+        format!("radius {} does not apply here.", r.unwrap_or(0.0)),
+        "Pixels, 0 to 1000, on a lower-third, caption or badge; 1000 makes a pill.",
+    );
     let highlight = t
         .highlight
         .as_deref()
@@ -1904,6 +1966,8 @@ fn resolve_text(t: TextSpec, path: &str, clock: &Clock, issues: &mut Vec<Issue>)
         stroke,
         shadow,
         highlight,
+        marker,
+        radius: t.radius,
         offset: (offset[0], offset[1]),
         exit: exit?,
     })
@@ -2783,6 +2847,25 @@ mod tests {
         assert_eq!(parse_ass_color("black@0.5").map(|c| c.alpha), Some(128));
         assert_eq!(parse_ass_color("red"), None);
         assert_eq!(parse_ass_color("#12345"), None);
+    }
+
+    #[test]
+    fn measured_text_needs_its_font_file_and_rounds_only_boxes() {
+        assert_eq!(
+            codes(
+                r##"{"clips":[{"color":"#000000","length":2}],"text":[
+                    {"text":"a","preset":"badge","radius":12},
+                    {"text":"a","radius":12},
+                    {"text":"a","animate":"ticker","marker":"#ff00"},
+                    {"text":"a\nb","preset":"split","animate":"chars-up"}]}"##
+            ),
+            [
+                "needs_font_file",
+                "invalid_text_style",
+                "invalid_color",
+                "invalid_text_style",
+            ]
+        );
     }
 
     #[test]
