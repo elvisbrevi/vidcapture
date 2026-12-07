@@ -1104,7 +1104,8 @@ fn bar_shift(text: &Text, align: u8, margin: f64, bars: &[Bar], h: f64) -> f64 {
 /// One text item as ASS events `(start, end, layer, body)`. Most are a
 /// single event; a typewriter or counter is one event per step, an exit
 /// other than a fade is an event of its own, lines spaced by `line_height`
-/// are drawn one per event (libass has no line spacing), and a shadow is a
+/// are drawn one per event (libass has no line spacing) entering in turn,
+/// and a shadow is a
 /// blurred copy on the layer below.
 fn text_events(text: &Text, t: &Timeline) -> Vec<(Duration, Duration, u8, String)> {
     let (w, h) = (t.width as f64, t.height as f64);
@@ -1136,15 +1137,23 @@ fn text_events(text: &Text, t: &Timeline) -> Vec<(Duration, Duration, u8, String
             .collect();
     }
 
+    // Spaced lines enter one after another and leave together.
+    let stagger = (text.length / 4 / groups.len() as u32).min(Duration::from_millis(150));
     let mut out = Vec::new();
-    for (chars, y) in groups {
+    for (k, (chars, y)) in groups.into_iter().enumerate() {
+        let delay = stagger * k as u32;
+        let line = Text {
+            start: text.start + delay,
+            length: text.length - delay,
+            ..text.clone()
+        };
         if let Some(sh) = &text.shadow {
             let (sx, sy) = (dx + sh.offset.0, dy + y + sh.offset.1);
-            for (a, b, body) in line_events(text, t, align, size, (sx, sy), Some(sh), &chars) {
+            for (a, b, body) in line_events(&line, t, align, size, (sx, sy), Some(sh), &chars) {
                 out.push((a, b, 0, body));
             }
         }
-        for (a, b, body) in line_events(text, t, align, size, (dx, dy + y), None, &chars) {
+        for (a, b, body) in line_events(&line, t, align, size, (dx, dy + y), None, &chars) {
             out.push((a, b, 1, body));
         }
     }
@@ -1726,6 +1735,23 @@ mod tests {
         assert!(e[0].contains("\\an8\\pos(960,142)}Top"), "{}", e[0]);
         assert!(
             e[1].ends_with("{\\fs35\\fsp6.5}MEET\\N{\\fs140\\fsp0}Kuroko"),
+            "{}",
+            e[1]
+        );
+    }
+
+    #[test]
+    fn spaced_lines_enter_one_after_another_and_leave_together() {
+        let e = dialogue(
+            r##"{"clips":[{"color":"#000000","length":3}],"text":[{"text":"One\nTwo","length":2,"line_height":1.5,"animate":"none"}]}"##,
+        );
+        assert!(
+            e[0].starts_with("Dialogue: 1,0:00:00.00,0:00:02.00,"),
+            "{}",
+            e[0]
+        );
+        assert!(
+            e[1].starts_with("Dialogue: 1,0:00:00.15,0:00:02.00,"),
             "{}",
             e[1]
         );
