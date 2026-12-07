@@ -248,7 +248,7 @@ pub fn run_zoom(args: ZoomArgs) -> anyhow::Result<()> {
     let range = args
         .validate_range(info.duration.unwrap_or(Duration::MAX))
         .map_err(anyhow::Error::msg)?;
-    let keys = follow_activity(
+    let (keys, _) = follow_activity(
         &args.source,
         range.start,
         range.length,
@@ -278,7 +278,11 @@ fn check_report(resolved: &Result<Timeline, Vec<Issue>>) -> serde_json::Value {
                 "visible_from": format!("{}s", ffmpeg::format_seconds(from)),
                 "visible_to": format!("{}s", ffmpeg::format_seconds(to)),
                 "length": format!("{}s", ffmpeg::format_seconds(c.length)),
-                "zoom": if c.auto_zoom { serde_json::json!("auto") } else { serde_json::json!(c.zoom.len()) },
+                "zoom": match (c.auto_zoom, c.zoom_fallback) {
+                    (true, true) => serde_json::json!({ "auto": true, "fallback": "center-of-change" }),
+                    (true, false) => serde_json::json!("auto"),
+                    _ => serde_json::json!(c.zoom.len()),
+                },
             })).collect::<Vec<_>>(),
             "text": t.texts.len(),
             "bars": t.bars.len(),
@@ -303,7 +307,8 @@ fn resolve_auto_zoom(timeline: &mut Timeline, verbose: bool) -> anyhow::Result<(
             ClipInput::Video {
                 path, start, size, ..
             } => {
-                clip.zoom = follow_activity(
+                let drifted;
+                (clip.zoom, drifted) = follow_activity(
                     path,
                     *start,
                     clip.length,
@@ -323,22 +328,27 @@ fn resolve_auto_zoom(timeline: &mut Timeline, verbose: bool) -> anyhow::Result<(
                     zoom::fit_to_rect(&mut clip.zoom, rect, frame);
                     // The window is smaller than the frame: zoom in that much
                     // further to show the footage as closely; zoom out to 1.
+                    // The fallback drift stays the gentle push it promises.
                     let grow = (frame.0 as f64 / win.w as f64)
                         .min(frame.1 as f64 / (win.h + win.bar) as f64);
-                    for k in clip.zoom.iter_mut().filter(|k| k.scale > 1.0) {
+                    for k in clip.zoom.iter_mut().filter(|k| k.scale > 1.0 && !drifted) {
                         k.scale = (k.scale * grow).min(6.0);
                     }
                 } else if let Some(size) = size {
                     zoom::fit_to_frame(&mut clip.zoom, *size, frame, clip.fit);
                 }
-                eprintln!(
-                    "clips[{}]: auto-zoom found {} keyframe(s)",
-                    i,
-                    clip.zoom.len()
-                );
+                if drifted {
+                    eprintln!("clips[{i}]: no activity to follow; slow zoom toward what changed");
+                } else {
+                    eprintln!(
+                        "clips[{}]: auto-zoom found {} keyframe(s)",
+                        i,
+                        clip.zoom.len()
+                    );
+                }
             }
             _ => terminal::print_warning(&format!(
-                "clips[{}]: \"zoom\": \"auto\" follows activity in a video; this clip has none",
+                "clips[{}]: auto-zoom follows activity in a video; this clip has none, so it does not zoom",
                 i
             )),
         }
@@ -356,7 +366,7 @@ fn follow_activity(
     speed: f64,
     fallback: bool,
     verbose: bool,
-) -> anyhow::Result<Vec<timeline::ZoomKey>> {
+) -> anyhow::Result<(Vec<timeline::ZoomKey>, bool)> {
     let raw = temp_path("gray");
     let ran = run_ffmpeg(
         zoom::build_activity_command(source, start, length.mul_f64(speed), &raw),
@@ -371,9 +381,9 @@ fn follow_activity(
         .collect();
     let keys = zoom::plan(&samples, length.as_secs_f64());
     if keys.is_empty() && fallback {
-        return Ok(zoom::drift(&samples, length.as_secs_f64()));
+        return Ok((zoom::drift(&samples, length.as_secs_f64()), true));
     }
-    Ok(keys)
+    Ok((keys, false))
 }
 
 /// `columns x rows` evenly spaced frames of `video`, tiled into one image.

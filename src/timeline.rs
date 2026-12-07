@@ -114,15 +114,9 @@ pub struct ClipSpec {
 pub enum ZoomSpec {
     Auto(String),
     Keys(Vec<ZoomKeySpec>),
-    Options(AutoZoomSpec),
-}
-
-/// `{"auto": true, "fallback": "center-of-change"}`.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AutoZoomSpec {
-    pub auto: bool,
-    pub fallback: Option<String>,
+    /// `{"auto": true, "fallback": "center-of-change"}`, read loosely so a
+    /// mistake in it is reported at its path.
+    Options(serde_json::Map<String, serde_json::Value>),
 }
 
 #[derive(Debug, Deserialize)]
@@ -1834,25 +1828,33 @@ fn resolve_clip(
         None => (false, Vec::new()),
         Some(ZoomSpec::Auto(word)) if word == "auto" => (true, Vec::new()),
         Some(ZoomSpec::Options(o)) => {
-            match o.fallback.as_deref() {
-                None => {}
-                Some("center-of-change") => zoom_fallback = true,
-                Some(other) => issues.push(Issue::new(
-                    "invalid_zoom",
-                    format!("{}.zoom.fallback", path),
-                    format!("Unknown zoom fallback '{}'.", other),
-                    "Use center-of-change: a slow zoom toward what changed when no activity is found.",
-                )),
+            for (key, value) in &o {
+                let ok = match key.as_str() {
+                    "auto" => value == &serde_json::json!(true),
+                    "fallback" => {
+                        zoom_fallback = value == "center-of-change";
+                        zoom_fallback
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    issues.push(Issue::new(
+                        "invalid_zoom",
+                        format!("{}.zoom.{}", path, key),
+                        format!("zoom.{} = {} is not accepted.", key, value),
+                        "A zoom object takes \"auto\": true and optionally \"fallback\": \"center-of-change\".",
+                    ));
+                }
             }
-            if !o.auto {
+            if !o.contains_key("auto") {
                 issues.push(Issue::new(
                     "invalid_zoom",
                     format!("{}.zoom.auto", path),
-                    "A zoom object only configures auto-zoom.",
-                    "Set auto to true, or remove zoom.",
+                    "A zoom object needs \"auto\": true.",
+                    "Add \"auto\": true, or write zoom keyframes instead.",
                 ));
             }
-            (o.auto, Vec::new())
+            (true, Vec::new())
         }
         Some(ZoomSpec::Auto(word)) => {
             issues.push(Issue::new(
@@ -2959,9 +2961,10 @@ mod tests {
         assert_eq!(
             codes(
                 r##"{"clips":[{"color":"#000000","length":"3s","zoom":{"auto":true,"fallback":"middle"}},
-                              {"color":"#000000","length":"3s","zoom":{"auto":false}}]}"##
+                              {"color":"#000000","length":"3s","zoom":{"auto":false}},
+                              {"color":"#000000","length":"3s","zoom":{"fallbak":"center-of-change"}}]}"##
             ),
-            ["invalid_zoom", "invalid_zoom"]
+            ["invalid_zoom"; 4]
         );
     }
 

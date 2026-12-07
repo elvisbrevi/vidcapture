@@ -183,19 +183,24 @@ pub fn plan(samples: &[(f64, Option<Area>)], clip_length: f64) -> Vec<ZoomKey> {
 }
 
 /// Fallback when `plan` finds nothing: zoom from 1 to `DRIFT_SCALE` over the
-/// whole clip toward the center of everything that changed (or the middle).
+/// whole clip toward the average center of the changes (or the middle), so
+/// one page switch does not outweigh a pane that scrolls all along.
 pub fn drift(samples: &[(f64, Option<Area>)], clip_length: f64) -> Vec<ZoomKey> {
-    let all = samples
+    let centers: Vec<(f64, f64)> = samples
         .iter()
         .filter_map(|s| s.1)
-        .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)));
+        .map(|a| ((a.0 + a.2) / 2.0, (a.1 + a.3) / 2.0))
+        .collect();
     let half = 0.5 / DRIFT_SCALE;
-    let center = all.map_or((0.5, 0.5), |a| {
+    let n = centers.len() as f64;
+    let center = if centers.is_empty() {
+        (0.5, 0.5)
+    } else {
         (
-            ((a.0 + a.2) / 2.0).clamp(half, 1.0 - half),
-            ((a.1 + a.3) / 2.0).clamp(half, 1.0 - half),
+            (centers.iter().map(|c| c.0).sum::<f64>() / n).clamp(half, 1.0 - half),
+            (centers.iter().map(|c| c.1).sum::<f64>() / n).clamp(half, 1.0 - half),
         )
-    });
+    };
     let mut k = key(0.0, DRIFT_SCALE, Some(center));
     k.over = Duration::from_secs_f64(clip_length);
     k.ease = Ease::Linear;
@@ -268,7 +273,11 @@ mod tests {
     /// slowly toward its center over the whole clip.
     #[test]
     fn drift_zooms_slowly_toward_everything_that_changed() {
-        let samples = [(0.5, Some((0.0, 0.5, 1.0, 1.0))), (1.0, None)];
+        let samples = [
+            (0.5, Some((0.0, 0.5, 1.0, 1.0))),
+            (0.6, Some((0.0, 0.5, 1.0, 1.0))),
+            (1.0, None),
+        ];
         assert!(plan(&samples, 4.0).is_empty());
         let keys = drift(&samples, 4.0);
         assert_eq!(keys.len(), 1);
