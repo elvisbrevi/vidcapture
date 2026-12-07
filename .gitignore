@@ -10,3 +10,7 @@
 # already existing elements were commented out
 
 #/target
+
+# Re-renders of the landing trailer (the published copy is landing/public/trailer.mp4)
+landing/trailer/trailer*.mp4
+landing/trailer/trailer_*

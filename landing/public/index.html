@@ -100,7 +100,10 @@
       track, as H.264/AAC MP4. Press <kbd>s</kbd> to stop, or set
       <code>-d 30s</code> to stop on a timer. Interval mode (<code>-e 10s</code>)
       splits a long recording into seamless, independently playable segments as
-      it goes — a crash only costs the current segment.
+      it goes — a crash only costs the current segment. With
+      <code>--log-input</code> (X11 and macOS) it also logs the pointer, clicks
+      and the times of key presses, so <code>render</code> can redraw the cursor
+      and zoom on clicks.
     </p>
 
     <figure class="track" aria-label="Interval mode: a 40 second recording split into four 10 second segments">
@@ -117,7 +120,8 @@
 <pre class="snippet"><code><span class="p">$</span> vidcapture start                    <span class="m"># record until you press 's'</span>
 <span class="p">$</span> vidcapture start -d 30s             <span class="m"># stop automatically after 30 seconds</span>
 <span class="p">$</span> vidcapture start -e 10s             <span class="m"># split into 10-second segments</span>
-<span class="p">$</span> vidcapture start -o ./recordings/   <span class="m"># save into ./recordings/</span></code></pre>
+<span class="p">$</span> vidcapture start -o ./recordings/   <span class="m"># save into ./recordings/</span>
+<span class="p">$</span> vidcapture start --log-input        <span class="m"># + pointer and clicks, for render</span></code></pre>
   </section>
 
   <!-- 02 · cut -->
@@ -236,25 +240,105 @@
 
 <pre class="snippet"><code>{
   "size": "1920x1080",
+  "background": { "gradient": ["#0e0f11", "#3a1512"], "angle": 135 },
+  "frame": { "titlebar": "macos" },
+  "snap_to_beats": true,
   "clips": [
-    { "color": "#0b0b0f", "length": "2s" },
-    { "source": "demo.mp4", "from": "12s", "to": "20s", "zoom": "auto",
-      "transition": { "type": "fadeblack", "length": "400ms" } }
+    { "id": "name", "color": "#120c0d", "length": "2.5s" },
+    { "id": "demo", "source": "demo.mp4", "from": "2s", "to": "9s", "zoom": "auto",
+      "speed": [ { "at": 0, "rate": 3 }, { "at": "4s", "rate": 1 } ],
+      "transition": { "type": "zoomin", "length": "400ms" } }
   ],
   "text": [
-    { "text": "Trailers", "from": 0.6, "to": 1.9, "preset": "hero", "animate": "pop" }
+    { "text": "Introducing\nvidcapture", "from": 0, "to": "name.end",
+      "preset": "split", "animate": "none", "exit": "blur" },
+    { "text": "Cut any range", "from": "demo.start+0.3", "to": "end",
+      "preset": "lower-third", "animate": "slide-left" }
   ],
   "audio": [
-    { "source": "music.mp3", "fade_in": "1s", "fade_out": "1s", "duck": true },
-    { "sfx": "whoosh", "at": 1.7 }
-  ]
+    { "sfx": "beat", "bpm": 120, "volume": 0.4 },
+    { "sfx": "whoosh", "at": "demo.start-0.3" }
+  ],
+  "effects": [ { "type": "zoom-punch", "from": "demo.start", "length": 0.35, "sfx": "auto" } ]
 }</code></pre>
 
 <pre class="snippet"><code><span class="p">$</span> vidcapture render trailer.json --check     <span class="m"># JSON report, renders nothing</span>
 <span class="p">$</span> vidcapture render trailer.json --preview   <span class="m"># fast draft + contact sheet</span>
 <span class="p">$</span> vidcapture render trailer.json             <span class="m"># trailer.mp4</span>
+<span class="p">$</span> vidcapture render trailer.json --web --gif --webm --poster 2.2s
+<span class="p">$</span> vidcapture render trailer.json --variants 1920x1080,1080x1920,1080x1080
 <span class="p">$</span> vidcapture render --schema                 <span class="m"># every field, as JSON Schema</span>
-<span class="p">$</span> vidcapture zoom demo.mp4 --from 12s --to 20s   <span class="m"># auto-zoom keyframes</span></code></pre>
+<span class="p">$</span> vidcapture zoom demo.mp4 --from 12s --to 20s   <span class="m"># auto-zoom keyframes</span>
+<span class="p">$</span> vidcapture beats music.mp3                 <span class="m"># {"bpm": 128, "first_beat": 0.42}</span></code></pre>
+
+    <div class="grid">
+      <article>
+        <h3>Product frame</h3>
+        <p>
+          Every clip in a window with rounded corners, a shadow and a macOS
+          title bar, over a color, gradient, moving aurora or image. Zoom
+          moves window and background together.
+        </p>
+      </article>
+      <article>
+        <h3>Times tied to clips</h3>
+        <p>
+          Give a clip an <code>id</code> and place text, sound and effects on
+          it — <code>"demo.start+0.3"</code>, <code>"end-1s"</code> — so
+          changing a clip moves everything on it.
+        </p>
+      </article>
+      <article>
+        <h3>Typography</h3>
+        <p>
+          Presets from <code>split</code> and <code>stat</code> to a pill
+          <code>badge</code>, your own font files, highlighted
+          <code>**words**</code> with a marker sweep, rounded boxes, and
+          entrances like <code>mask-reveal</code>, <code>chars-up</code> and a
+          <code>ticker</code> crawl, each with its own exit.
+        </p>
+      </article>
+      <article>
+        <h3>Effects and bars</h3>
+        <p>
+          Zoom punch, light leak, motion blur, chromatic, spotlight and color
+          grade (a LUT too), each with a strength and fades. Letterbox bars
+          slide or close in, with gradients and an accent line.
+        </p>
+      </article>
+      <article>
+        <h3>Cursor and clicks</h3>
+        <p>
+          From <code>start --log-input</code>: a larger, smoothed pointer with
+          a ripple on each click, and <code>"zoom": "auto"</code> that follows
+          the clicks and typing.
+        </p>
+      </article>
+      <article>
+        <h3>On the beat</h3>
+        <p>
+          Speed ramps skim the typing and land on the result. <code>beats</code>
+          measures a song and <code>snap_to_beats</code> moves cuts onto it;
+          without music, a built-in <code>beat</code> bed and new sounds.
+        </p>
+      </article>
+      <article>
+        <h3>Every format in one run</h3>
+        <p>
+          <code>--web</code> (≤720p), <code>--gif</code>, <code>--webm</code>,
+          a <code>--poster</code> frame, and <code>--variants</code> for
+          landscape, vertical and square feeds.
+        </p>
+      </article>
+      <article>
+        <h3>Checks that look</h3>
+        <p>
+          <code>--check</code> warns about text outside the safe zone, on a
+          bar, too short to read or low on contrast against the picture, and
+          about a flat first frame.
+        </p>
+      </article>
+    </div>
 
     <p class="note">
       <code>zoom</code> is Screen Studio–style auto-zoom: it finds where a
@@ -317,8 +401,9 @@
       <article>
         <h3>Check before you render</h3>
         <p>
-          <code>render --check</code> reports every timeline problem as JSON,
-          with its path and a hint, so a mistake costs nothing.
+          <code>render --check</code> reports every timeline problem and
+          warning as JSON, with its path and a hint, so a mistake costs
+          nothing.
         </p>
       </article>
     </div>

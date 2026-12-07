@@ -255,8 +255,8 @@ vidcapture beats music.mp3                 # {"bpm": 128, "first_beat": 0.42}
 
 [`examples/launch`](examples/launch) is a framed launch trailer built from a
 9-second recording: `vidcapture render examples/launch/trailer.json`. The
-website's trailer is [`landing/trailer`](landing/trailer): `vidcapture render
-landing/trailer/trailer.json --gif`.
+website's trailer and this README's GIF come from
+[`landing/trailer`](landing/trailer) ([how to re-render](landing/README.md)).
 
 Text needs ffmpeg with libass (Homebrew's `ffmpeg-full` on macOS, as for
 `label`). The renderer's design is in
