@@ -248,7 +248,14 @@ pub fn run_zoom(args: ZoomArgs) -> anyhow::Result<()> {
     let range = args
         .validate_range(info.duration.unwrap_or(Duration::MAX))
         .map_err(anyhow::Error::msg)?;
-    let keys = follow_activity(&args.source, range.start, range.length, 1.0, args.verbose)?;
+    let keys = follow_activity(
+        &args.source,
+        range.start,
+        range.length,
+        1.0,
+        false,
+        args.verbose,
+    )?;
     println!(
         "{}",
         serde_json::to_string_pretty(&zoom::keys_to_json(&keys)).expect("keys are JSON")
@@ -296,7 +303,14 @@ fn resolve_auto_zoom(timeline: &mut Timeline, verbose: bool) -> anyhow::Result<(
             ClipInput::Video {
                 path, start, size, ..
             } => {
-                clip.zoom = follow_activity(path, *start, clip.length, clip.speed, verbose)?;
+                clip.zoom = follow_activity(
+                    path,
+                    *start,
+                    clip.length,
+                    clip.speed,
+                    clip.zoom_fallback,
+                    verbose,
+                )?;
                 let frame = (timeline.width, timeline.height);
                 if let Some(f) = &clip.frame {
                     let win = compose::window(f, *size, frame.0, frame.1);
@@ -340,6 +354,7 @@ fn follow_activity(
     start: Duration,
     length: Duration,
     speed: f64,
+    fallback: bool,
     verbose: bool,
 ) -> anyhow::Result<Vec<timeline::ZoomKey>> {
     let raw = temp_path("gray");
@@ -354,7 +369,11 @@ fn follow_activity(
         .into_iter()
         .map(|(t, area)| (t / speed, area))
         .collect();
-    Ok(zoom::plan(&samples, length.as_secs_f64()))
+    let keys = zoom::plan(&samples, length.as_secs_f64());
+    if keys.is_empty() && fallback {
+        return Ok(zoom::drift(&samples, length.as_secs_f64()));
+    }
+    Ok(keys)
 }
 
 /// `columns x rows` evenly spaced frames of `video`, tiled into one image.

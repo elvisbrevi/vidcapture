@@ -216,6 +216,8 @@ vidcapture zoom demo.mp4 --from 12s --to 20s   # auto-zoom keyframes to paste
   sound plays.
 - **Zoom**: keyframes measured from the clip's start, each easing (`smooth`,
   `linear`, `snap`) to a `scale` and `center`; or `"zoom": "auto"`.
+  `{"auto": true, "fallback": "center-of-change"}` zooms slowly (1 → 1.15)
+  toward what changed when the footage has no small activity to follow.
 - **Effects**: `glitch`, `shake`, `flash`, `vignette`, `grain`, `blur`,
   `mono`, `zoom-punch`, `chromatic`, `light-leak`, `motion-blur`,
   `color-grade` (`preset` or a `.cube` `lut`) and `spotlight` (a lit

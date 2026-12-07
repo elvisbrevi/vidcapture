@@ -114,6 +114,15 @@ pub struct ClipSpec {
 pub enum ZoomSpec {
     Auto(String),
     Keys(Vec<ZoomKeySpec>),
+    Options(AutoZoomSpec),
+}
+
+/// `{"auto": true, "fallback": "center-of-change"}`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutoZoomSpec {
+    pub auto: bool,
+    pub fallback: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -370,6 +379,8 @@ pub struct Clip {
     pub fit: Fit,
     /// `"zoom": "auto"`: keyframes still to be worked out from the footage.
     pub auto_zoom: bool,
+    /// With no activity to zoom into, drift slowly toward what changed.
+    pub zoom_fallback: bool,
     pub zoom: Vec<ZoomKey>,
     /// How this clip joins the one before it. Never set on the first clip.
     pub transition: Option<Transition>,
@@ -1818,9 +1829,31 @@ fn resolve_clip(
         }
     };
 
+    let mut zoom_fallback = false;
     let (auto_zoom, zoom) = match clip.zoom {
         None => (false, Vec::new()),
         Some(ZoomSpec::Auto(word)) if word == "auto" => (true, Vec::new()),
+        Some(ZoomSpec::Options(o)) => {
+            match o.fallback.as_deref() {
+                None => {}
+                Some("center-of-change") => zoom_fallback = true,
+                Some(other) => issues.push(Issue::new(
+                    "invalid_zoom",
+                    format!("{}.zoom.fallback", path),
+                    format!("Unknown zoom fallback '{}'.", other),
+                    "Use center-of-change: a slow zoom toward what changed when no activity is found.",
+                )),
+            }
+            if !o.auto {
+                issues.push(Issue::new(
+                    "invalid_zoom",
+                    format!("{}.zoom.auto", path),
+                    "A zoom object only configures auto-zoom.",
+                    "Set auto to true, or remove zoom.",
+                ));
+            }
+            (o.auto, Vec::new())
+        }
         Some(ZoomSpec::Auto(word)) => {
             issues.push(Issue::new(
                 "invalid_zoom",
@@ -1884,6 +1917,7 @@ fn resolve_clip(
         length,
         fit,
         auto_zoom,
+        zoom_fallback,
         zoom,
         transition,
         volume,
@@ -2915,7 +2949,20 @@ mod tests {
     fn zoom_auto_is_flagged_for_the_renderer() {
         let t = resolve_str(r##"{"clips":[{"color":"#000000","length":"3s","zoom":"auto"}]}"##)
             .unwrap();
-        assert!(t.clips[0].auto_zoom);
+        assert!(t.clips[0].auto_zoom && !t.clips[0].zoom_fallback);
+
+        let t = resolve_str(
+            r##"{"clips":[{"color":"#000000","length":"3s","zoom":{"auto":true,"fallback":"center-of-change"}}]}"##,
+        )
+        .unwrap();
+        assert!(t.clips[0].auto_zoom && t.clips[0].zoom_fallback);
+        assert_eq!(
+            codes(
+                r##"{"clips":[{"color":"#000000","length":"3s","zoom":{"auto":true,"fallback":"middle"}},
+                              {"color":"#000000","length":"3s","zoom":{"auto":false}}]}"##
+            ),
+            ["invalid_zoom", "invalid_zoom"]
+        );
     }
 
     #[test]

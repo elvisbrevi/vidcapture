@@ -36,6 +36,8 @@ const LEAD_IN: f64 = 0.4;
 const MOVE: f64 = 0.5;
 const MIN_HOLD: f64 = 0.8;
 const HOLD_AFTER: f64 = 0.5;
+/// How far the fallback drift zooms in over a clip.
+const DRIFT_SCALE: f64 = 1.15;
 
 /// Build the ffmpeg command that writes `length` of `source` from `start` as
 /// raw grayscale difference frames to `raw_output`.
@@ -180,6 +182,26 @@ pub fn plan(samples: &[(f64, Option<Area>)], clip_length: f64) -> Vec<ZoomKey> {
     keys
 }
 
+/// Fallback when `plan` finds nothing: zoom from 1 to `DRIFT_SCALE` over the
+/// whole clip toward the center of everything that changed (or the middle).
+pub fn drift(samples: &[(f64, Option<Area>)], clip_length: f64) -> Vec<ZoomKey> {
+    let all = samples
+        .iter()
+        .filter_map(|s| s.1)
+        .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)));
+    let half = 0.5 / DRIFT_SCALE;
+    let center = all.map_or((0.5, 0.5), |a| {
+        (
+            ((a.0 + a.2) / 2.0).clamp(half, 1.0 - half),
+            ((a.1 + a.3) / 2.0).clamp(half, 1.0 - half),
+        )
+    });
+    let mut k = key(0.0, DRIFT_SCALE, Some(center));
+    k.over = Duration::from_secs_f64(clip_length);
+    k.ease = Ease::Linear;
+    vec![k]
+}
+
 fn key(at: f64, scale: f64, center: Option<(f64, f64)>) -> ZoomKey {
     let round = |v: f64| (v * 100.0).round() / 100.0;
     ZoomKey {
@@ -241,6 +263,22 @@ pub fn keys_to_json(keys: &[ZoomKey]) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A page-sized change is too big to zoom into, so the fallback drifts
+    /// slowly toward its center over the whole clip.
+    #[test]
+    fn drift_zooms_slowly_toward_everything_that_changed() {
+        let samples = [(0.5, Some((0.0, 0.5, 1.0, 1.0))), (1.0, None)];
+        assert!(plan(&samples, 4.0).is_empty());
+        let keys = drift(&samples, 4.0);
+        assert_eq!(keys.len(), 1);
+        assert_eq!(
+            (keys[0].scale, keys[0].over),
+            (1.15, Duration::from_secs(4))
+        );
+        assert_eq!(keys[0].center, Some((0.5, 0.57)));
+        assert_eq!(drift(&[], 4.0)[0].center, Some((0.5, 0.5)));
+    }
 
     fn frame_with_box(x0: usize, y0: usize, x1: usize, y1: usize) -> Vec<u8> {
         let mut f = vec![0u8; GRID_W * GRID_H];
