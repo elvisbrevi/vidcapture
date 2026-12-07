@@ -809,7 +809,7 @@ pub struct Issue {
 }
 
 impl Issue {
-    fn new(
+    pub fn new(
         code: &'static str,
         path: impl Into<String>,
         message: impl Into<String>,
@@ -2672,7 +2672,7 @@ pub fn parse_ass_color(value: &str) -> Option<AssColor> {
     })
 }
 
-fn parse_size(size: &str) -> Option<(u32, u32)> {
+pub fn parse_size(size: &str) -> Option<(u32, u32)> {
     let (w, h) = size.split_once('x')?;
     let (w, h): (u32, u32) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
     (w >= 16 && h >= 16 && w <= 7680 && h <= 7680 && w % 2 == 0 && h % 2 == 0).then_some((w, h))

@@ -29,14 +29,19 @@ into the next (record, then cut, then label).
 With `--json`, the last line on stdout is one object:
 
 ```json
-{"ok": true, "command": "cut", "output": "talk_cut.mp4", "warnings": []}
+{"ok": true, "command": "cut", "output": "talk_cut.mp4", "outputs": ["talk_cut.mp4"], "warnings": []}
 {"ok": false, "command": "cut", "error": "Source file not found: talk.mp4", "warnings": []}
 ```
 
 - Exit code `0` with `ok: true`: `output` is the file written. For
   `start -e`, it is a glob (`…_seg*.mp4`) matching every segment.
+  `outputs` lists every file written; `render` writes several with
+  `--variants 1920x1080,1080x1920`, `--web`, `--gif`, `--webm` or
+  `--poster <TIME>`, and `output` is the first of them.
 - Exit code `1` with `ok: false`: `error` says what went wrong and how to fix
-  it (e.g. the command that installs ffmpeg). Nothing partial is left behind.
+  it (e.g. the command that installs ffmpeg). Nothing partial is left behind;
+  a `render` that already finished some of its files keeps them and names
+  them in `error`, so rerun only what failed.
 - Exit code `2`: the arguments were invalid. clap's message is on stderr and
   stdout has no JSON. Fix the arguments; do not retry unchanged.
 - `warnings` are not failures, but tell the user about them: a cut range past

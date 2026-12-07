@@ -741,6 +741,35 @@ fn render_speed_plays_a_range_faster() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// --variants renders one file per size, each with the extra outputs asked for.
+#[test]
+fn render_variants_write_every_size_and_extra() {
+    let dir = std::env::temp_dir().join("vidcapture_render_e2e_variants");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let timeline = dir.join("promo.json");
+    std::fs::write(
+        &timeline,
+        r##"{"size":"320x180","clips":[{"color":"#204080","length":1}]}"##,
+    )
+    .unwrap();
+
+    let result = vidcapture(&[
+        "render", timeline.to_str().unwrap(), "--variants", "320x180,180x320",
+        "--web", "--gif", "--webm", "--poster", "0.5s",
+    ]);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "render should succeed, stderr: {}", stderr);
+    for size in ["320x180", "180x320"] {
+        for extension in ["mp4", "web.mp4", "gif", "webm", "poster.png"] {
+            let file = dir.join(format!("promo_{size}.{extension}"));
+            assert!(file.is_file(), "missing {}", file.display());
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// --check prints a JSON report naming every problem's path, and fails.
 #[test]
 fn render_check_reports_problems_as_json() {

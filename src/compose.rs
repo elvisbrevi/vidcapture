@@ -853,7 +853,6 @@ fn round3(x: f64) -> f64 {
 }
 
 /// Mix `labels` into one stream named `name`; a single label passes through.
-
 fn mix(parts: &mut Vec<String>, labels: &[String], name: &str) -> String {
     if labels.len() == 1 {
         return labels[0].clone();

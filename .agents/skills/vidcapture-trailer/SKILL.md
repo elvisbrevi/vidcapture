@@ -42,6 +42,11 @@ look at a preview, and render.
    right thing, nothing cut off. Fix and preview again as needed.
 6. **Render**: `vidcapture render trailer.json`. Report the output path and
    length. Re-renders never overwrite: a second render is `trailer_1.mp4`.
+   Add what the user will publish in the same run: `--web` (≤720p copy for
+   a landing page), `--gif` (README), `--webm`, `--poster 2.2s` (the
+   `<video poster>` frame; pick a moment with the title on screen), and
+   `--variants 1920x1080,1080x1920,1080x1080` for one file per feed. With
+   variants, `--check` reports each size, so fix every size's warnings.
 
 ## How times work
 
@@ -116,7 +121,10 @@ pill `badge` with the version at the top (`"radius": 1000`), a `title` of
 itself with `fit: "contain"` over a gradient `background` (vertical frames
 leave room above and below for text). Close with a `ticker` caption listing
 the smaller fixes and an end card with the install command. `pop` or `click`
-sfx on each badge, one `whoosh` per change.
+sfx on each badge, one `whoosh` per change. To post the same changelog on
+landscape feeds too, keep `"size": "1080x1920"` and render
+`--variants 1080x1920,1080x1080`; texts sit in fractions of the frame, so
+check each size's warnings and contact sheet.
 
 **Feature spotlight**, 6–12s, one feature: the clip at scale 1 for a beat,
 then a `spotlight` on the control that matters (`"rect": [x, y, w, h]` in

@@ -175,6 +175,10 @@ bars, audio layers, and effects placed on the rendered video's clock.
 vidcapture render trailer.json --check     # JSON report with errors and warnings, renders nothing
 vidcapture render trailer.json --preview   # trailer_preview.mp4 + .png contact sheet
 vidcapture render trailer.json             # trailer.mp4
+vidcapture render trailer.json --web --gif --webm --poster 2.2s
+                                           # + trailer.web.mp4 (≤720p), .gif, .webm, .poster.png
+vidcapture render trailer.json --variants 1920x1080,1080x1920,1080x1080
+                                           # trailer_1920x1080.mp4, trailer_1080x1920.mp4, …
 vidcapture render --schema                 # every field, as JSON Schema
 vidcapture zoom demo.mp4 --from 12s --to 20s   # auto-zoom keyframes to paste
 ```
@@ -265,8 +269,10 @@ vidcapture is built to be driven by an agent from a user's request ("record
 30 seconds and caption the intro"):
 
 - **`--json`** on `start`, `cut`, `label`, `render`, and `zoom` prints one result object on stdout:
-  `{"ok": true, "command": "cut", "output": "talk_cut.mp4", "warnings": []}`,
+  `{"ok": true, "command": "cut", "output": "talk_cut.mp4", "outputs": ["talk_cut.mp4"], "warnings": []}`,
   or `{"ok": false, ..., "error": "..."}` with exit code 1. Usage errors exit 2.
+  `outputs` lists every file written (a render with `--variants`, `--web`,
+  `--gif`, `--webm` or `--poster` writes several); `output` is the first.
 - **Stop without a keyboard** — write `s` to `start`'s stdin, or on macOS and
   Linux send it `SIGINT`/`SIGTERM`. Either way ffmpeg finalizes a playable MP4
   and the result is printed.

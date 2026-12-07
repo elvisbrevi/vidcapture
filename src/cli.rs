@@ -106,9 +106,44 @@ pub struct RenderArgs {
     #[arg(short, long)]
     pub output: Option<PathBuf>,
 
+    /// Render at this size instead of the timeline's (e.g. 1080x1920)
+    #[arg(long, value_parser = parse_size_arg, conflicts_with = "variants")]
+    pub size: Option<String>,
+
+    /// Render once per size, as <name>_<W>x<H>.mp4 (e.g. 1920x1080,1080x1920)
+    #[arg(long, value_parser = parse_size_arg, value_delimiter = ',')]
+    pub variants: Vec<String>,
+
+    /// Also write a copy for the web, at most 720p: <name>.web.mp4
+    #[arg(long)]
+    pub web: bool,
+
+    /// Also write a GIF, at most 480 px on its longer side, 12 fps: <name>.gif
+    #[arg(long)]
+    pub gif: bool,
+
+    /// Also write a VP9 WebM: <name>.webm
+    #[arg(long)]
+    pub webm: bool,
+
+    /// Also save the frame at this time as <name>.poster.png (e.g. 2.2s)
+    #[arg(long, value_parser = parse_timespec)]
+    pub poster: Option<Duration>,
+
     /// Show ffmpeg output
     #[arg(short, long)]
     pub verbose: bool,
+}
+
+/// A `WxH` frame size, as the timeline's `size` takes it.
+fn parse_size_arg(input: &str) -> Result<String, String> {
+    crate::timeline::parse_size(input)
+        .map(|(w, h)| format!("{w}x{h}"))
+        .ok_or_else(|| {
+            format!(
+                "'{input}' is not a size: use WxH with even sides from 16 to 7680, e.g. 1080x1920"
+            )
+        })
 }
 
 #[derive(Parser, Debug, Clone)]

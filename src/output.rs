@@ -141,8 +141,32 @@ pub fn resolve_label_output_path(source: &Path, output: Option<&Path>) -> anyhow
 
 /// Resolve the output path for a render: `<timeline-stem>.mp4` beside the
 /// timeline, or `<timeline-stem>_preview.mp4` for a preview.
-pub fn resolve_render_output_path(timeline: &Path, output: Option<&Path>, preview: bool) -> anyhow::Result<PathBuf> {
-    resolve_derived_output_path(timeline, output, if preview { "preview" } else { "" })
+/// A `variant` size (`1080x1920`) is added to the name, a file name given in
+/// `output` included (with `preview` too), so each size gets its own file.
+pub fn resolve_render_output_path(
+    timeline: &Path,
+    output: Option<&Path>,
+    preview: bool,
+    variant: Option<&str>,
+) -> anyhow::Result<PathBuf> {
+    let suffix: Vec<&str> = [preview.then_some("preview"), variant]
+        .into_iter()
+        .flatten()
+        .collect();
+    match (output, variant) {
+        (Some(file), Some(_)) if !names_directory(file) => {
+            let stem = file.file_stem().unwrap_or_default().to_string_lossy();
+            let file = file.with_file_name(format!("{stem}_{}.mp4", suffix.join("_")));
+            resolve_derived_output_path(timeline, Some(&file), "")
+        }
+        _ => resolve_derived_output_path(timeline, output, &suffix.join("_")),
+    }
+}
+
+/// An existing directory, or a path ending in a separator: `clips/`
+/// everywhere, and `clips\` on Windows too.
+fn names_directory(path: &Path) -> bool {
+    path.is_dir() || path.to_string_lossy().ends_with(std::path::is_separator)
 }
 
 /// Resolve the output path for a command that derives a new video from a
@@ -172,11 +196,7 @@ fn resolve_derived_output_path(
             dir.join(derived_file_name(&source_stem, suffix))
         }
         Some(path) => {
-            // A trailing separator marks a directory, whichever the platform
-            // uses: `clips/` everywhere, and `clips\` on Windows too.
-            let is_dir = (path.exists() && path.is_dir())
-                || path.to_string_lossy().ends_with(std::path::is_separator);
-            if is_dir {
+            if names_directory(path) {
                 let dir = resolve_output_directory(path)?;
                 dir.join(derived_file_name(&source_stem, suffix))
             } else {
@@ -716,6 +736,26 @@ mod tests {
         let source = PathBuf::from("/videos/talk.mp4");
         let result = resolve_cut_output_path(&source, None).unwrap();
         assert_eq!(result, PathBuf::from("/videos/talk_cut.mp4"));
+    }
+
+    #[test]
+    fn render_variants_add_their_size_to_every_name() {
+        let dir = std::env::temp_dir().join("vidcapture_test_render_variant_names");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let timeline = dir.join("promo.json");
+
+        let named = |output: Option<&Path>, preview| {
+            resolve_render_output_path(&timeline, output, preview, Some("1080x1920")).unwrap()
+        };
+        assert_eq!(named(None, false), dir.join("promo_1080x1920.mp4"));
+        assert_eq!(named(None, true), dir.join("promo_preview_1080x1920.mp4"));
+        let out = dir.join("out.mp4");
+        assert_eq!(named(Some(&out), false), dir.join("out_1080x1920.mp4"));
+        assert_eq!(named(Some(&out), true), dir.join("out_preview_1080x1920.mp4"));
+        assert_eq!(named(Some(&dir), false), dir.join("promo_1080x1920.mp4"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

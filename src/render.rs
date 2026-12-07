@@ -19,34 +19,129 @@ use crate::{output, terminal, zoom};
 const SHEET_COLUMNS: u32 = 4;
 const SHEET_ROWS: u32 = 2;
 
-/// The rendered video's path; `None` for `--schema` and `--check`.
-pub fn run(args: RenderArgs) -> anyhow::Result<Option<PathBuf>> {
+/// Every file written; none for `--schema` and `--check`.
+pub fn run(args: RenderArgs) -> anyhow::Result<Vec<PathBuf>> {
     if args.schema {
         println!("{}", timeline::SCHEMA);
-        return Ok(None);
+        return Ok(vec![]);
     }
     let path = args
         .timeline
+        .clone()
         .expect("clap requires a timeline unless --schema");
     let json = std::fs::read_to_string(&path)
         .map_err(|e| anyhow::anyhow!("Cannot read timeline {}: {}", path.display(), e))?;
     let base_dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
 
-    let resolved = timeline::parse(&json)
-        .map_err(|issue| vec![issue])
-        .and_then(|spec| timeline::resolve(spec, &base_dir, &ffmpeg::probe_media));
+    // `--size` or each of `--variants` replaces the timeline's own size.
+    let variants: Vec<&String> = args
+        .variants
+        .iter()
+        .enumerate()
+        .filter(|(i, v)| !args.variants[..*i].contains(v))
+        .map(|(_, v)| v)
+        .collect();
+    let sizes: Vec<Option<&String>> = if variants.is_empty() {
+        vec![args.size.as_ref()]
+    } else {
+        variants.iter().copied().map(Some).collect()
+    };
+    let resolve_at = |size: Option<&String>| {
+        timeline::parse(&json)
+            .map_err(|issue| vec![issue])
+            .and_then(|mut spec| {
+                if let Some(size) = size {
+                    spec.size = Some(size.clone());
+                }
+                timeline::resolve(spec, &base_dir, &ffmpeg::probe_media)
+            })
+            .and_then(|t| match poster_issue(&t, args.poster) {
+                Some(issue) => Err(vec![issue]),
+                None => Ok(t),
+            })
+    };
 
     if args.check {
+        let resolved: Vec<_> = sizes.iter().map(|s| resolve_at(*s)).collect();
+        let report = if variants.is_empty() {
+            check_report(&resolved[0])
+        } else {
+            serde_json::Value::Object(
+                variants
+                    .iter()
+                    .zip(&resolved)
+                    .map(|(size, r)| (size.to_string(), check_report(r)))
+                    .collect(),
+            )
+        };
         println!(
             "{}",
-            serde_json::to_string_pretty(&check_report(&resolved)).expect("report is JSON")
+            serde_json::to_string_pretty(&report).expect("report is JSON")
         );
-        if let Err(issues) = &resolved {
-            anyhow::bail!("timeline has {} problem(s)", issues.len());
+        let problems: usize = resolved
+            .iter()
+            .filter_map(|r| r.as_ref().err())
+            .map(Vec::len)
+            .sum();
+        if problems > 0 {
+            anyhow::bail!("timeline has {} problem(s)", problems);
         }
-        return Ok(None);
+        return Ok(vec![]);
     }
 
+    let mut written = vec![];
+    for size in sizes {
+        let variant = size.filter(|_| !variants.is_empty());
+        if let Err(e) = render_one(&args, &path, resolve_at(size), variant, &mut written) {
+            if written.is_empty() {
+                return Err(e);
+            }
+            // Finished files stay, so a retry should redo only what failed.
+            let kept: Vec<String> = written.iter().map(|p| p.display().to_string()).collect();
+            anyhow::bail!(
+                "{e}\nThese files were finished and kept: {}",
+                kept.join(", ")
+            );
+        }
+    }
+    Ok(written)
+}
+
+/// `--poster` must land on a frame of the video.
+fn poster_issue(timeline: &Timeline, poster: Option<Duration>) -> Option<Issue> {
+    let at = poster?;
+    let last_frame = timeline.duration().as_secs_f64() - 1.0 / timeline.fps as f64;
+    (at.as_secs_f64() > last_frame).then(|| {
+        Issue::new(
+            "invalid_poster",
+            "--poster",
+            format!(
+                "--poster {}s is past the last frame of the {}s video.",
+                ffmpeg::format_seconds(at),
+                ffmpeg::format_seconds(timeline.duration())
+            ),
+            "Pick a time inside the video, e.g. when the title is on screen.",
+        )
+    })
+}
+
+/// The extra files `render` can write beside the video.
+#[derive(Clone, Copy)]
+enum Extra {
+    Web,
+    Gif,
+    Webm,
+    Poster(Duration),
+}
+
+/// Render one size of the timeline, then the extra files asked for.
+fn render_one(
+    args: &RenderArgs,
+    path: &Path,
+    resolved: Result<Timeline, Vec<Issue>>,
+    variant: Option<&String>,
+    written: &mut Vec<PathBuf>,
+) -> anyhow::Result<()> {
     let mut timeline = resolved.map_err(|issues| {
         let lines: Vec<String> = issues
             .iter()
@@ -58,7 +153,6 @@ pub fn run(args: RenderArgs) -> anyhow::Result<Option<PathBuf>> {
             lines.join("\n")
         )
     })?;
-
     for w in timeline::warnings(&timeline) {
         terminal::print_warning(&format!("{}: {} {}", w.path, w.message, w.hint));
     }
@@ -69,8 +163,12 @@ pub fn run(args: RenderArgs) -> anyhow::Result<Option<PathBuf>> {
     } else {
         Quality::Final
     };
-    let output_path =
-        output::resolve_render_output_path(&path, args.output.as_deref(), args.preview)?;
+    let output_path = output::resolve_render_output_path(
+        path,
+        args.output.as_deref(),
+        args.preview,
+        variant.map(String::as_str),
+    )?;
 
     let ass_path = (!timeline.texts.is_empty()).then(|| temp_path("ass"));
     let result = (|| {
@@ -98,18 +196,42 @@ pub fn run(args: RenderArgs) -> anyhow::Result<Option<PathBuf>> {
 
     let seconds = timeline.duration().as_secs_f64();
     eprintln!("Rendered {:.1}s to {}", seconds, output_path.display());
+    written.push(output_path.clone());
 
     if args.preview {
-        let sheet = output_path.with_extension("png");
-        let sheet = output::avoid_collision(&sheet);
+        let sheet = output::avoid_collision(&output_path.with_extension("png"));
         run_ffmpeg(
             build_sheet_command(&output_path, &sheet, timeline.duration()),
             &sheet,
             args.verbose,
         )?;
         eprintln!("Contact sheet saved to {}", sheet.display());
+        written.push(sheet);
     }
-    Ok(Some(output_path))
+    let extras = [
+        args.web.then_some((Extra::Web, "web.mp4")),
+        args.gif.then_some((Extra::Gif, "gif")),
+        args.webm.then_some((Extra::Webm, "webm")),
+        args.poster.map(|at| (Extra::Poster(at), "poster.png")),
+    ];
+    for (extra, extension) in extras.into_iter().flatten() {
+        let file = output::avoid_collision(&output_path.with_extension(extension));
+        run_ffmpeg(
+            build_extra_command(&output_path, &file, extra),
+            &file,
+            args.verbose,
+        )?;
+        // ffmpeg exits 0 when a seek finds no frame, and writes nothing.
+        if !file.is_file() {
+            anyhow::bail!(
+                "ffmpeg wrote no {}; pick an earlier --poster time",
+                file.display()
+            );
+        }
+        eprintln!("Saved {}", file.display());
+        written.push(file);
+    }
+    Ok(())
 }
 
 pub fn run_zoom(args: ZoomArgs) -> anyhow::Result<()> {
@@ -251,6 +373,60 @@ fn build_sheet_command(video: &Path, sheet: &Path, length: Duration) -> std::pro
     cmd
 }
 
+/// The command that turns the rendered `video` into `file`, the `extra` asked for.
+fn build_extra_command(video: &Path, file: &Path, extra: Extra) -> std::process::Command {
+    let mut cmd = std::process::Command::new("ffmpeg");
+    cmd.args(["-y", "-hide_banner"]);
+    if let Extra::Poster(at) = extra {
+        cmd.args(["-ss", &ffmpeg::format_seconds(at)]);
+    }
+    cmd.arg("-i").arg(video);
+    match extra {
+        Extra::Poster(_) => {
+            cmd.args(["-frames:v", "1", "-update", "1"]);
+        }
+        // The longer side is at most 480 px; one pass builds the palette.
+        Extra::Gif => {
+            cmd.args([
+                "-vf",
+                "fps=12,scale='if(gt(iw,ih),min(480,iw),-2)':'if(gt(iw,ih),-2,min(480,ih))':flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse",
+                "-an",
+            ]);
+        }
+        Extra::Webm => {
+            cmd.args([
+                "-c:v",
+                "libvpx-vp9",
+                "-crf",
+                "32",
+                "-b:v",
+                "0",
+                "-row-mt",
+                "1",
+            ]);
+            cmd.args(["-c:a", "libopus"]);
+        }
+        // The shorter side is at most 720 px, so vertical videos shrink too.
+        Extra::Web => {
+            cmd.args([
+                "-vf",
+                "scale='if(gt(iw,ih),-2,min(720,iw))':'if(gt(iw,ih),min(720,ih),-2)'",
+            ]);
+            cmd.args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "26"]);
+            cmd.args([
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "copy",
+                "-movflags",
+                "+faststart",
+            ]);
+        }
+    }
+    cmd.arg(file);
+    cmd
+}
+
 /// Run one ffmpeg pass, removing `output` and explaining the failure if it fails.
 fn run_ffmpeg(cmd: std::process::Command, output_path: &Path, verbose: bool) -> anyhow::Result<()> {
     let platform = Platform::current();
@@ -289,6 +465,14 @@ fn run_ffmpeg(cmd: std::process::Command, output_path: &Path, verbose: bool) -> 
         if stderr.contains(&format!("No such filter: '{filter}'")) {
             anyhow::bail!(
                 "This ffmpeg has no {filter} filter, which {wants} needs. Update ffmpeg: {}",
+                platform.ffmpeg_install_command()
+            );
+        }
+    }
+    for (encoder, wants) in [("libvpx-vp9", "--webm"), ("libopus", "--webm")] {
+        if stderr.contains(&format!("Unknown encoder '{encoder}'")) {
+            anyhow::bail!(
+                "This ffmpeg has no {encoder} encoder, which {wants} needs. Update ffmpeg: {}",
                 platform.ffmpeg_install_command()
             );
         }
@@ -332,6 +516,18 @@ fn temp_path(extension: &str) -> PathBuf {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// A poster must land on a frame: the last one starts one frame before the end.
+    #[test]
+    fn a_poster_past_the_last_frame_is_an_issue() {
+        let spec =
+            timeline::parse(r##"{"fps":30,"clips":[{"color":"#000000","length":1}]}"##).unwrap();
+        let t = timeline::resolve(spec, Path::new("."), &|_: &Path| Err("none".into())).unwrap();
+        let at = |s: f64| poster_issue(&t, Some(Duration::from_secs_f64(s)));
+        assert!(at(0.95).is_none());
+        assert_eq!(at(0.99).map(|i| i.code), Some("invalid_poster"));
+        assert!(poster_issue(&t, None).is_none());
+    }
 
     /// An ffmpeg that crashes mid-render logs no error of its own: the
     /// failure must still say how it ended, without the progress lines.
