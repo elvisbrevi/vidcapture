@@ -1125,6 +1125,15 @@ pub fn resolve(
                 continue;
             }
         };
+        if right && b.animate.as_deref() != Some("slide") {
+            issues.push(Issue::new(
+                "invalid_animate",
+                format!("{}.direction", path),
+                "direction only applies to a slide animation.",
+                "Set animate to slide, or remove direction.",
+            ));
+            continue;
+        }
         let animate = match (b.animate.as_deref().unwrap_or("none"), right) {
             ("none", false) => BarAnimate::None,
             ("slide", false) => BarAnimate::Slide,
@@ -1259,6 +1268,7 @@ pub fn resolve(
             format!("frequency {} does not apply here.", frequency),
             "Shake only: 0.1 to 5, 1 is normal.",
         );
+        let graded = e.preset.is_some() || e.lut.is_some();
         let grade = match (kind, e.preset.as_deref(), e.lut) {
             (EffectKind::ColorGrade, Some(p), None) => {
                 GRADES.iter().find(|g| g.0 == p).map(|g| g.1.clone())
@@ -1279,7 +1289,7 @@ pub fn resolve(
             _ => None,
         };
         bad(
-            (kind == EffectKind::ColorGrade) == grade.is_some(),
+            if kind == EffectKind::ColorGrade { grade.is_some() } else { !graded },
             "preset",
             "color-grade takes one `preset` (teal-orange, warm, cool, contrast) or one `lut` file; other effects take neither.".into(),
             "Give color-grade a preset or a lut.",
@@ -3126,20 +3136,24 @@ mod tests {
                 r##"{"clips":[{"color":"#000000","length":4}],
                     "bars":[{"position":"center","animate":"close"},
                             {"animate":"slide","over":3},
-                            {"color":["#000000"]}],
+                            {"color":["#000000"]},
+                            {"position":"top","direction":"right"}],
                     "text":[{"text":"a","position":"bar-top"}],
                     "effects":[{"type":"grain","strength":2},
                                {"type":"blur","frequency":2},
                                {"type":"color-grade","preset":"sepia"},
                                {"type":"spotlight"},
                                {"type":"zoom-punch","fade_in":0.1},
-                               {"type":"mono","fade_in":3,"fade_out":3}]}"##
+                               {"type":"mono","fade_in":3,"fade_out":3},
+                               {"type":"blur","preset":"warm"}]}"##
             ),
             [
                 "invalid_animate",
                 "invalid_animate",
                 "invalid_color",
+                "invalid_animate",
                 "no_bar_for_text",
+                "invalid_effect_option",
                 "invalid_effect_option",
                 "invalid_effect_option",
                 "invalid_effect_option",

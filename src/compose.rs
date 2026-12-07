@@ -594,7 +594,7 @@ pub fn build_render_filter(
             };
             edges
                 .iter()
-                .map(|y| format!(",drawbox=x=0:y={y}:w=iw:h={aw}:color={c}:t=fill"))
+                .map(|y| format!(",drawbox=x=0:y={y}:w=iw:h={aw}:color={c}:t=fill:replace=1"))
                 .collect()
         });
         let source = match bar.gradient {
@@ -690,7 +690,7 @@ pub fn build_render_filter(
             ),
             EffectKind::Blur => (vec![format!("gblur=sigma={}", round3(20.0 * sv))], false),
             EffectKind::Chromatic => {
-                let s = ((w as f64 / 320.0) * sv).round().max(1.0);
+                let s = ((w as f64 / 320.0) * sv).round();
                 (vec![format!("rgbashift=rh=-{s}:bh={s}")], false)
             }
             EffectKind::Vignette => (vec!["vignette=angle=PI/4".to_string()], true),
@@ -736,12 +736,12 @@ pub fn build_render_filter(
         let len = round3(e.length.as_secs_f64());
         let effect = match e.kind {
             EffectKind::Shake => {
-                // A copy 2% larger moves inside the frame, so no border shows.
-                let m = round3(w as f64 * 0.01 * sv);
+                // A copy 2% (+2px) larger moves up to 1% per axis inside the frame, so no border shows.
+                let (mx, my) = (round3(w as f64 * 0.01 * sv), round3(h as f64 * 0.01 * sv));
                 let f = e.frequency;
-                let amp = format!("{m}*{}", fade("t"));
+                let k = fade("t");
                 format!(
-                    "[eb{j}]scale=trunc(iw*1.02/2)*2:trunc(ih*1.02/2)*2,crop={w}:{h}:x='(iw-ow)/2+{amp}*sin(t*{:.2})':y='(ih-oh)/2+{amp}*cos(t*{:.2})'[ef{j}]",
+                    "[eb{j}]scale=trunc(iw*1.02/2)*2+2:trunc(ih*1.02/2)*2+2,crop={w}:{h}:x='(iw-ow)/2+{mx}*{k}*sin(t*{:.2})':y='(ih-oh)/2+{my}*{k}*cos(t*{:.2})'[ef{j}]",
                     53.0 * f,
                     47.0 * f
                 )
@@ -847,11 +847,12 @@ pub fn build_render_filter(
     parts.join(";")
 }
 
-/// Mix `labels` into one stream named `name`; a single label passes through.
 /// `x` with at most 3 decimals, for filter arguments.
 fn round3(x: f64) -> f64 {
     (x * 1000.0).round() / 1000.0
 }
+
+/// Mix `labels` into one stream named `name`; a single label passes through.
 
 fn mix(parts: &mut Vec<String>, labels: &[String], name: &str) -> String {
     if labels.len() == 1 {
@@ -2267,7 +2268,7 @@ mod tests {
         assert!(g.contains("[eb2]noise=alls=9:allf=t+u[ef2]"), "{g}");
         assert!(g.contains("[ea2][ef2]blend=all_expr='B*1*1*clip((T-1.000)/0.500,0,1)+A*(1-1*1*clip((T-1.000)/0.500,0,1))'"), "{g}");
         // Shake moves a copy 2% larger instead of cropping the whole video.
-        assert!(g.contains("scale=trunc(iw*1.02/2)*2:trunc(ih*1.02/2)*2,crop=640:360:x='(iw-ow)/2+6.4*1*sin(t*106.00)'"), "{g}");
+        assert!(g.contains("scale=trunc(iw*1.02/2)*2+2:trunc(ih*1.02/2)*2+2,crop=640:360:x='(iw-ow)/2+6.4*1*sin(t*106.00)':y='(ih-oh)/2+3.6*1*cos"), "{g}");
         // Spotlight: a mask drawn once, placed at the effect's start.
         assert!(
             g.contains("setpts=PTS+3.000/TB[sp4]") && g.contains("[eb4][sp4]overlay"),
