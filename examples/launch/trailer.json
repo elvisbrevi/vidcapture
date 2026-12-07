@@ -33,5 +33,10 @@
     { "sfx": "whoosh", "at": "demo.start-0.35" },
     { "sfx": "boom", "at": "cta.start+0.2" }
   ],
-  "effects": [ { "type": "flash", "from": "cta.start+0.2", "length": 0.3 } ]
+  "effects": [
+    { "type": "zoom-punch", "from": "name.start+0.4", "length": 0.35 },
+    { "type": "motion-blur", "from": "demo.start+0.3", "length": 0.5, "strength": 0.6 },
+    { "type": "flash", "from": "cta.start+0.2", "length": 0.3 },
+    { "type": "light-leak", "from": "cta.start+0.2", "length": 1.6, "strength": 0.45, "fade_out": 0.5 }
+  ]
 }

@@ -182,10 +182,28 @@ pub struct BarSpec {
     pub from: Option<TimeSpec>,
     pub to: Option<TimeSpec>,
     pub length: Option<TimeSpec>,
-    pub color: Option<String>,
+    pub color: Option<BarColorSpec>,
     pub position: Option<String>,
     pub height: Option<u32>,
     pub animate: Option<String>,
+    pub direction: Option<String>,
+    pub over: Option<TimeSpec>,
+    pub accent: Option<AccentSpec>,
+}
+
+/// One color, or two blended from the bar's outer edge to its inner one.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum BarColorSpec {
+    One(String),
+    Gradient(Vec<String>),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccentSpec {
+    pub color: Option<String>,
+    pub width: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -214,6 +232,14 @@ pub struct EffectSpec {
     pub from: Option<TimeSpec>,
     pub to: Option<TimeSpec>,
     pub length: Option<TimeSpec>,
+    pub strength: Option<f64>,
+    pub fade_in: Option<TimeSpec>,
+    pub fade_out: Option<TimeSpec>,
+    pub frequency: Option<f64>,
+    pub preset: Option<String>,
+    pub lut: Option<PathBuf>,
+    pub rect: Option<[f64; 4]>,
+    pub radius: Option<f64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -408,6 +434,8 @@ pub struct Text {
     pub marker: Option<AssColor>,
     /// Corner radius in pixels of the box of a boxed preset.
     pub radius: Option<f64>,
+    /// Centered in the bar on this edge (`bar-top`, `bar-bottom`).
+    pub bar: Option<BarPosition>,
     /// Shift from the anchor, as fractions of the frame.
     pub offset: (f64, f64),
     pub exit: Exit,
@@ -508,9 +536,26 @@ pub struct Bar {
     pub start: Duration,
     pub length: Duration,
     pub color: String,
+    /// Outer and inner edge colors, instead of `color`.
+    pub gradient: Option<[AssColor; 2]>,
     pub position: BarPosition,
     pub height: u32,
-    pub slide: bool,
+    pub animate: BarAnimate,
+    /// How long the entrance and exit take; `None` picks from the length.
+    pub over: Option<Duration>,
+    /// A line along the inner edge: color and width in pixels.
+    pub accent: Option<(String, u32)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarAnimate {
+    None,
+    /// Sweeps in from the left and out to the right.
+    Slide,
+    /// Sweeps in from the right and out to the left.
+    SlideRight,
+    /// Grows from its edge and shrinks back.
+    Close,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -566,11 +611,29 @@ impl Sfx {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Effect {
     pub kind: EffectKind,
     pub start: Duration,
     pub length: Duration,
+    /// 0..1: how strong the effect is; 1 is the effect as it always was.
+    pub strength: f64,
+    pub fade_in: Duration,
+    pub fade_out: Duration,
+    /// Shake speed, 1 normal.
+    pub frequency: f64,
+    pub grade: Option<Grade>,
+    /// Spotlight: the lit rectangle (fractions x, y, w, h) and corner radius.
+    pub spot: Option<([f64; 4], f64)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Grade {
+    Lut(PathBuf),
+    TealOrange,
+    Warm,
+    Cool,
+    Contrast,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -582,6 +645,13 @@ pub enum EffectKind {
     Grain,
     Blur,
     Mono,
+    /// A quick 1 → 1.04 → 1 zoom of the whole frame.
+    ZoomPunch,
+    Chromatic,
+    LightLeak,
+    MotionBlur,
+    ColorGrade,
+    Spotlight,
 }
 
 // ---------------------------------------------------------------------------
@@ -630,6 +700,13 @@ pub const EXITS: &[(&str, Exit)] = &[
 
 pub const WEIGHTS: &[(&str, u16)] = &[("regular", 400), ("bold", 700), ("black", 900)];
 
+pub const GRADES: &[(&str, Grade)] = &[
+    ("teal-orange", Grade::TealOrange),
+    ("warm", Grade::Warm),
+    ("cool", Grade::Cool),
+    ("contrast", Grade::Contrast),
+];
+
 pub const POSITIONS: &[(&str, u8)] = &[
     ("bottom-left", 1),
     ("bottom", 2),
@@ -658,6 +735,12 @@ pub const EFFECTS: &[(&str, EffectKind)] = &[
     ("grain", EffectKind::Grain),
     ("blur", EffectKind::Blur),
     ("mono", EffectKind::Mono),
+    ("zoom-punch", EffectKind::ZoomPunch),
+    ("chromatic", EffectKind::Chromatic),
+    ("light-leak", EffectKind::LightLeak),
+    ("motion-blur", EffectKind::MotionBlur),
+    ("color-grade", EffectKind::ColorGrade),
+    ("spotlight", EffectKind::Spotlight),
 ];
 
 /// `xfade` transitions offered by name. A subset of ffmpeg's list, picked to
@@ -983,7 +1066,7 @@ pub fn resolve(
         spans,
     };
 
-    let mut texts = Vec::new();
+    let (mut texts, mut text_paths) = (Vec::new(), Vec::new());
     for (i, t) in spec.text.into_iter().enumerate() {
         let path = format!("text[{}]", i);
         if let Some(t) = resolve_text(t, &path, &clock, &mut issues) {
@@ -998,12 +1081,13 @@ pub fn resolve(
             if measures && crate::font::face(&faces, family, 400).is_none() {
                 issues.push(Issue::new(
                     "needs_font_file",
-                    path,
+                    path.clone(),
                     format!("radius, marker, chars-up and ticker measure the text, and no file in `fonts` that vidcapture can read is the family '{}'.", family),
                     "Add the font's .ttf or .otf to the timeline's `fonts` and name its family in `font`.",
                 ));
             }
             texts.push(t);
+            text_paths.push(path);
         }
     }
 
@@ -1028,32 +1112,105 @@ pub fn resolve(
                 continue;
             }
         };
-        let slide = match b.animate.as_deref().unwrap_or("none") {
-            "none" => false,
-            "slide" => true,
-            other => {
+        let right = match b.direction.as_deref() {
+            None | Some("left") => false,
+            Some("right") => true,
+            Some(other) => {
                 issues.push(Issue::new(
                     "invalid_animate",
-                    format!("{}.animate", path),
-                    format!("Unknown bar animation '{}'.", other),
-                    "Use none or slide.",
+                    format!("{}.direction", path),
+                    format!("Unknown slide direction '{}'.", other),
+                    "Use left (in from the left, the default) or right.",
                 ));
                 continue;
             }
         };
+        if right && b.animate.as_deref() != Some("slide") {
+            issues.push(Issue::new(
+                "invalid_animate",
+                format!("{}.direction", path),
+                "direction only applies to a slide animation.",
+                "Set animate to slide, or remove direction.",
+            ));
+            continue;
+        }
+        let animate = match (b.animate.as_deref().unwrap_or("none"), right) {
+            ("none", false) => BarAnimate::None,
+            ("slide", false) => BarAnimate::Slide,
+            ("slide", true) => BarAnimate::SlideRight,
+            ("close", false) if position != BarPosition::Center => BarAnimate::Close,
+            (other, _) => {
+                issues.push(Issue::new(
+                    "invalid_animate",
+                    format!("{}.animate", path),
+                    format!("Bar animation '{}' does not apply here.", other),
+                    "Use none, slide (direction left or right), or close on a top or bottom bar.",
+                ));
+                continue;
+            }
+        };
+        let over = time(b.over.as_ref(), &format!("{}.over", path), &mut issues);
+        if over.is_some_and(|o| o * 2 > length) || (over.is_some() && animate == BarAnimate::None) {
+            issues.push(Issue::new(
+                "invalid_animate",
+                format!("{}.over", path),
+                "`over` times the entrance and the exit, so it needs an animation and at most half the bar's length.".to_string(),
+                "Set animate, or a shorter over.",
+            ));
+        }
+        let color_path = format!("{}.color", path);
+        let (solid, gradient) = match b.color {
+            None => (color("black@0.6", &color_path, &mut issues), None),
+            Some(BarColorSpec::One(c)) => (color(&c, &color_path, &mut issues), None),
+            Some(BarColorSpec::Gradient(c)) if c.len() == 2 => {
+                let outer = ass_color(&c[0], &color_path, &mut issues);
+                let inner = ass_color(&c[1], &color_path, &mut issues);
+                (String::new(), outer.zip(inner).map(|(o, i)| [o, i]))
+            }
+            Some(BarColorSpec::Gradient(_)) => {
+                issues.push(Issue::new(
+                    "invalid_color",
+                    color_path,
+                    "A bar gradient has two colors.",
+                    "From the outer edge to the inner one: [\"#000000\", \"#000000@0\"].",
+                ));
+                continue;
+            }
+        };
+        let accent = b.accent.map(|a| {
+            let c = a.color.as_deref().unwrap_or("#ffffff");
+            (
+                color(c, &format!("{}.accent.color", path), &mut issues),
+                a.width.unwrap_or(3).clamp(1, 40),
+            )
+        });
         let height_px = b.height.unwrap_or(height / 10).clamp(1, height);
         bars.push(Bar {
             start,
             length,
-            color: color(
-                b.color.as_deref().unwrap_or("black@0.6"),
-                &format!("{}.color", path),
-                &mut issues,
-            ),
+            color: solid,
+            gradient,
             position,
             height: height_px,
-            slide,
+            animate,
+            over,
+            accent,
         });
+    }
+
+    for (t, path) in texts.iter().zip(&text_paths) {
+        if let Some(edge) = t.bar
+            && !bars.iter().any(|b| {
+                b.position == edge && b.start <= t.start && t.start + t.length <= b.start + b.length
+            })
+        {
+            issues.push(Issue::new(
+                "no_bar_for_text",
+                format!("{}.position", path),
+                "No bar on that edge covers this text's whole time.",
+                "Add a bar at that position from before the text to after it, or position the text elsewhere.",
+            ));
+        }
     }
 
     let mut audio = Vec::new();
@@ -1082,11 +1239,122 @@ pub fn resolve(
             &mut issues,
         );
         let w = window(&path, e.from, e.to, e.length, &clock, &mut issues);
-        if let (Some(kind), Some((start, length))) = (kind, w) {
+        let (Some(kind), Some((start, length))) = (kind, w) else {
+            continue;
+        };
+        let before = issues.len();
+        let mut bad = |ok: bool, field: &str, message: String, hint: &str| {
+            if !ok {
+                issues.push(Issue::new(
+                    "invalid_effect_option",
+                    format!("{}.{}", path, field),
+                    message,
+                    hint,
+                ));
+            }
+        };
+        let strength = e.strength.unwrap_or(1.0);
+        bad(
+            (0.0..=1.0).contains(&strength),
+            "strength",
+            format!("strength {} is out of range.", strength),
+            "0 to 1; 1 is the full effect.",
+        );
+        let frequency = e.frequency.unwrap_or(1.0);
+        bad(
+            e.frequency.is_none()
+                || (kind == EffectKind::Shake && (0.1..=5.0).contains(&frequency)),
+            "frequency",
+            format!("frequency {} does not apply here.", frequency),
+            "Shake only: 0.1 to 5, 1 is normal.",
+        );
+        let graded = e.preset.is_some() || e.lut.is_some();
+        let grade = match (kind, e.preset.as_deref(), e.lut) {
+            (EffectKind::ColorGrade, Some(p), None) => {
+                GRADES.iter().find(|g| g.0 == p).map(|g| g.1.clone())
+            }
+            (EffectKind::ColorGrade, None, Some(lut)) => {
+                let file = base_dir.join(lut);
+                let cube = file
+                    .extension()
+                    .is_some_and(|x| x.eq_ignore_ascii_case("cube"));
+                bad(
+                    file.is_file() && cube,
+                    "lut",
+                    format!("Not a .cube file: {}", file.display()),
+                    "A 3D LUT in .cube format, relative to the timeline's folder.",
+                );
+                Some(Grade::Lut(file))
+            }
+            _ => None,
+        };
+        bad(
+            if kind == EffectKind::ColorGrade { grade.is_some() } else { !graded },
+            "preset",
+            "color-grade takes one `preset` (teal-orange, warm, cool, contrast) or one `lut` file; other effects take neither.".into(),
+            "Give color-grade a preset or a lut.",
+        );
+        let spot = e.rect.map(|r| (r, e.radius.unwrap_or(24.0)));
+        let in_frame = |r: &[f64; 4]| {
+            r.iter().all(|v| (0.0..=1.0).contains(v))
+                && r[0] + r[2] <= 1.0
+                && r[1] + r[3] <= 1.0
+                && r[2] > 0.0
+                && r[3] > 0.0
+        };
+        bad(
+            (kind == EffectKind::Spotlight) == spot.as_ref().is_some_and(|s| in_frame(&s.0)),
+            "rect",
+            "spotlight needs a `rect` inside the frame; other effects take none.".into(),
+            "[x, y, width, height] as fractions of the frame: [0.6, 0.1, 0.3, 0.2].",
+        );
+        bad(
+            e.radius.is_none()
+                || (kind == EffectKind::Spotlight
+                    && (0.0..=500.0).contains(&e.radius.unwrap_or(0.0))),
+            "radius",
+            "radius is for spotlight, 0 to 500 pixels.".into(),
+            "Remove it, or use it on a spotlight.",
+        );
+        let fade_in = time(
+            e.fade_in.as_ref(),
+            &format!("{}.fade_in", path),
+            &mut issues,
+        )
+        .unwrap_or_default();
+        let fade_out = time(
+            e.fade_out.as_ref(),
+            &format!("{}.fade_out", path),
+            &mut issues,
+        )
+        .unwrap_or_default();
+        if kind == EffectKind::ZoomPunch && fade_in + fade_out > Duration::ZERO {
+            issues.push(Issue::new(
+                "invalid_effect_option",
+                format!("{}.fade_in", path),
+                "A zoom-punch eases in and out by itself.",
+                "Remove fade_in and fade_out; set its length instead.",
+            ));
+        }
+        if fade_in + fade_out > length {
+            issues.push(Issue::new(
+                "invalid_effect_option",
+                format!("{}.fade_in", path),
+                "fade_in and fade_out together are longer than the effect.",
+                "Shorten them, or lengthen the effect.",
+            ));
+        }
+        if issues.len() == before {
             effects.push(Effect {
                 kind,
                 start,
                 length,
+                strength,
+                fade_in,
+                fade_out,
+                frequency,
+                grade,
+                spot,
             });
         }
     }
@@ -1516,7 +1784,10 @@ fn resolve_clip(
             "invalid_speed",
             format!("{}.speed", path),
             format!("Speed {} is out of range.", speed),
-            format!("Use {} to {}; 1 is unchanged, 3 skims through typing.", MIN_SPEED, MAX_SPEED),
+            format!(
+                "Use {} to {}; 1 is unchanged, 3 skims through typing.",
+                MIN_SPEED, MAX_SPEED
+            ),
         ));
     } else if speed != 1.0 && !matches!(input, ClipInput::Video { .. }) {
         issues.push(Issue::new(
@@ -1526,13 +1797,12 @@ fn resolve_clip(
             "Remove `speed`, or change the `length` of this clip.",
         ));
     }
-    let length = if matches!(input, ClipInput::Video { .. })
-        && (MIN_SPEED..=MAX_SPEED).contains(&speed)
-    {
-        length.div_f64(speed)
-    } else {
-        length
-    };
+    let length =
+        if matches!(input, ClipInput::Video { .. }) && (MIN_SPEED..=MAX_SPEED).contains(&speed) {
+            length.div_f64(speed)
+        } else {
+            length
+        };
 
     let fit = match clip.fit.as_deref().unwrap_or("contain") {
         "contain" => Fit::Contain,
@@ -1735,16 +2005,26 @@ fn resolve_text(t: TextSpec, path: &str, clock: &Clock, issues: &mut Vec<Issue>)
         "animation",
         issues,
     );
-    let align = t.position.as_deref().and_then(|p| {
-        lookup(
-            POSITIONS,
-            p,
-            &format!("{}.position", path),
-            "invalid_position",
-            "position",
-            issues,
-        )
-    });
+    let bar = match t.position.as_deref() {
+        Some("bar-top") => Some(BarPosition::Top),
+        Some("bar-bottom") => Some(BarPosition::Bottom),
+        _ => None,
+    };
+    let align = t
+        .position
+        .as_deref()
+        .filter(|_| bar.is_none())
+        .and_then(|p| {
+            lookup(
+                POSITIONS,
+                p,
+                &format!("{}.position", path),
+                "invalid_position",
+                "position",
+                issues,
+            )
+        })
+        .or(bar.map(|_| 5));
     let color = t
         .color
         .as_deref()
@@ -1967,6 +2247,7 @@ fn resolve_text(t: TextSpec, path: &str, clock: &Clock, issues: &mut Vec<Issue>)
         highlight,
         marker,
         radius: t.radius,
+        bar,
         offset: (offset[0], offset[1]),
         exit: exit?,
     })
@@ -2846,6 +3127,41 @@ mod tests {
         assert_eq!(parse_ass_color("black@0.5").map(|c| c.alpha), Some(128));
         assert_eq!(parse_ass_color("red"), None);
         assert_eq!(parse_ass_color("#12345"), None);
+    }
+
+    #[test]
+    fn effect_and_bar_options_are_checked_against_their_type() {
+        assert_eq!(
+            codes(
+                r##"{"clips":[{"color":"#000000","length":4}],
+                    "bars":[{"position":"center","animate":"close"},
+                            {"animate":"slide","over":3},
+                            {"color":["#000000"]},
+                            {"position":"top","direction":"right"}],
+                    "text":[{"text":"a","position":"bar-top"}],
+                    "effects":[{"type":"grain","strength":2},
+                               {"type":"blur","frequency":2},
+                               {"type":"color-grade","preset":"sepia"},
+                               {"type":"spotlight"},
+                               {"type":"zoom-punch","fade_in":0.1},
+                               {"type":"mono","fade_in":3,"fade_out":3},
+                               {"type":"blur","preset":"warm"}]}"##
+            ),
+            [
+                "invalid_animate",
+                "invalid_animate",
+                "invalid_color",
+                "invalid_animate",
+                "no_bar_for_text",
+                "invalid_effect_option",
+                "invalid_effect_option",
+                "invalid_effect_option",
+                "invalid_effect_option",
+                "invalid_effect_option",
+                "invalid_effect_option",
+                "invalid_effect_option",
+            ]
+        );
     }
 
     #[test]

@@ -122,3 +122,22 @@ reading frames or levels back, not by reading the filter docs.
 - `xfade` refuses inputs on different timebases, and `concat` outputs on
   1/1000000 (AVTB) whatever its inputs use, so a transition after a cut
   failed. Every clip ends in `settb=AVTB`, so all joins agree.
+
+## Effects with strength and fades
+
+- An effect at strength 1 without fades stays a filter in the main chain with
+  `enable=`, so old timelines keep their graph. Otherwise the stream is
+  `split`, the effect runs on one copy, and `blend` mixes it back:
+  `all_opacity` for a constant strength (fast), `all_expr` with `T` for
+  fades (per-pixel, so only inside the window via `enable`).
+- Grain, glitch, blur, flash and chromatic scale their own amount by
+  strength (grain's noise amplitude drives bitrate); vignette, mono,
+  motion-blur, color-grade, light-leak and spotlight are mixed by it.
+- Shake scales a copy by 1.02 and moves the crop inside it, overlaid only in
+  its window, so the rest of the video keeps its full frame. Zoom-punch reuses
+  `zoom_filter` with two keys on absolute time.
+- Spotlight and light-leak sources are `still()` images (geq once), shifted
+  with `setpts=PTS+start/TB` so the overlay meets them at the effect's start,
+  and `eof_action=pass` after it.
+- Bars: `close` moves the bar from beyond its edge (overlay `y`), a gradient
+  bar is a `geq` still with alpha, the accent a `drawbox` on the bar source.

@@ -79,7 +79,11 @@ look at a preview, and render.
    centered `title` (`pop` or `focus`) so the beats do not all look the same.
    `whoosh` on cuts, not on every one.
 4. Cinema letterbox through the demo part: two black `bars`, top and bottom,
-   height ≈ 8% of the frame.
+   height ≈ 8% of the frame, `"animate": "close"` so they slide in from the
+   edges; a gradient color (`["#000000", "#000000@0"]`) softens the inner
+   edge. A `zoom-punch` on the hit and `motion-blur` (0.3s) over a fast zoom
+   sell the energy; keep `grain` at `strength` 0.3 so it does not bloat
+   the file.
 5. End card: `color` clip of at least 2.5s, `title` with `glitch` or
    `focus`, `subtitle` with `slide-up` for the one action (URL or install
    command), `boom` + a `flash` effect (0.3s) on the reveal.
@@ -113,6 +117,14 @@ itself with `fit: "contain"` over a gradient `background` (vertical frames
 leave room above and below for text). Close with a `ticker` caption listing
 the smaller fixes and an end card with the install command. `pop` or `click`
 sfx on each badge, one `whoosh` per change.
+
+**Feature spotlight**, 6–12s, one feature: the clip at scale 1 for a beat,
+then a `spotlight` on the control that matters (`"rect": [x, y, w, h]` in
+fractions of the frame, `fade_in`/`fade_out` 0.3s, `strength` 0.8) while a
+`lower-third` names it in 2–4 words; a `click` sfx where the user clicks and
+a `zoom-punch` (0.35s) with a `hit` on the result. Close on a `title` with
+`light-leak` (`strength` 0.5) over the reveal. With a frame, measure `rect`
+on the final picture (`--preview` and the contact sheet), not the source.
 
 **Vertical teaser** (`"size": "1080x1920"`), 10–15s: `fit: "cover"` on
 landscape footage, or keep `contain` with a brand `background`; big `hero`
