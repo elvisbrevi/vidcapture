@@ -1916,6 +1916,13 @@ fn resolve_text(t: TextSpec, path: &str, clock: &Clock, issues: &mut Vec<Issue>)
         "exit",
         issues,
     );
+    bad(
+        issues,
+        animate != Some(Animate::Ticker) || matches!(exit, Some(Exit::Fade | Exit::None) | None),
+        "exit",
+        "A ticker leaves by crossing the frame; it can only fade out at the end.".into(),
+        "Use exit \"fade\" (the default) or \"none\".",
+    );
     let upper = match t.case.as_deref() {
         None => false,
         Some("upper") => true,
@@ -2849,12 +2856,14 @@ mod tests {
                     {"text":"a","preset":"badge","radius":12},
                     {"text":"a","radius":12},
                     {"text":"a","animate":"ticker","marker":"#ff00"},
-                    {"text":"a\nb","preset":"split","animate":"chars-up"}]}"##
+                    {"text":"a\nb","preset":"split","animate":"chars-up"},
+                    {"text":"a","animate":"ticker","exit":"pop"}]}"##
             ),
             [
                 "needs_font_file",
                 "invalid_text_style",
                 "invalid_color",
+                "invalid_text_style",
                 "invalid_text_style",
             ]
         );

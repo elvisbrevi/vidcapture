@@ -88,7 +88,11 @@ reading frames or levels back, not by reading the filter docs.
 - libass does not report text widths. `font.rs` reads advances from the
   `fonts` files (`cmap`, `hmtx`; scale `\fs / (OS/2 winAscent + winDescent)`,
   which is how libass sizes text) for rounded boxes, markers, chars-up and
-  ticker; measured within 2% of rendered Inter and DejaVu (no kerning).
+  ticker, plus pair kerning from `GPOS` (`kern` feature, PairPos 1/2,
+  extension lookups) or the old `kern` table. The ASS sets `Kerning: yes`
+  (libass leaves it off by default), and libass skips kerning on text with
+  letter spacing, so `Font::width` does too. Measured within 1% of rendered
+  Inter and DejaVu.
   Shapes are `\p1` drawings from (0,0) placed by their top-left corner
   (`\an7`), on layer 0 under the text; the style's box is hidden with
   `\3a&HFF&\4a&HFF&`.

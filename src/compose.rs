@@ -950,7 +950,7 @@ pub fn escape_ass_text(text: &str) -> String {
 pub fn build_ass(t: &Timeline) -> String {
     let (w, h) = (t.width as f64, t.height as f64);
     let mut doc = format!(
-        "[Script Info]\nScriptType: v4.00+\nPlayResX: {}\nPlayResY: {}\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\n\
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: {}\nPlayResY: {}\nWrapStyle: 0\nScaledBorderAndShadow: yes\nKerning: yes\n\n[V4+ Styles]\n\
          Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n",
         t.width, t.height
     );
@@ -1175,7 +1175,7 @@ fn text_events(text: &Text, t: &Timeline) -> Vec<(Duration, Duration, u8, String
     let weight = text.weight.unwrap_or(if s.bold { 700 } else { 400 });
     let face = crate::font::face(&t.faces, text.font.as_deref().unwrap_or(&t.font), weight);
     let spacing = text.letter_spacing.map_or(s.spacing * h, |ls| ls * size);
-    let measure = |l: &[(char, bool)]| {
+    let measure = |l: &[(char, bool)]| -> f64 {
         let l: String = l.iter().map(|c| c.0).collect();
         face.map_or(0.0, |f| f.width(&l, size, spacing))
     };
@@ -1252,7 +1252,10 @@ fn text_events(text: &Text, t: &Timeline) -> Vec<(Duration, Duration, u8, String
                 let mut from = 0;
                 while let Some(a) = (from..l.len()).find(|&i| l[i].1) {
                     let b = (a..l.len()).find(|&i| !l[i].1).unwrap_or(l.len());
-                    let (x0, x1) = (measure(&l[..a]), measure(&l[..b]) - spacing);
+                    // Where letter `a` starts: the text through it, less its own width, so
+                    // the kerning before it counts.
+                    let x0 = measure(&l[..=a]) - measure(&l[a..=a]);
+                    let x1 = measure(&l[..b]) - spacing;
                     let body = rounded_rect(x1 - x0 + 0.1 * size, 0.3 * size, 0.06 * size);
                     let at = (x + x0 - 0.05 * size, top + (i as f64 + 0.6) * size);
                     shapes.push((body, color, 7, at, true));
@@ -1281,7 +1284,7 @@ fn text_events(text: &Text, t: &Timeline) -> Vec<(Duration, Duration, u8, String
                 .iter()
                 .enumerate()
                 .map(|(j, &i)| {
-                    let shift = (x + measure(&chars[..i]), dy + y);
+                    let shift = (x + measure(&chars[..=i]) - measure(&chars[i..=i]), dy + y);
                     let rise = Text {
                         start: line.start + step * j as u32,
                         length: line.length - step * j as u32,
@@ -1400,12 +1403,7 @@ fn line_events(
         Kind::Shape { body, sweep, .. } => (Some(body), *sweep),
         _ => (None, false),
     };
-    // A ticker runs to the end; a shape has no letters to type or count.
-    let exit = if text.animate == Animate::Ticker {
-        Exit::None
-    } else {
-        text.exit
-    };
+    let exit = text.exit;
     // Shapes skip what only letters can do: color flashes, clipping to the
     // text, and (for a sweeping marker) scaling.
     let animate = match (shape.is_some(), text.animate) {
@@ -1510,7 +1508,11 @@ fn line_events(
         }
         Animate::Ticker => {
             let (from, to) = ticker.unwrap_or_default();
-            format!("\\move({:.0},{ay:.0},{:.0},{ay:.0})", ax + from, ax + to)
+            format!(
+                "\\fad(0,{out})\\move({:.0},{ay:.0},{:.0},{ay:.0})",
+                ax + from,
+                ax + to
+            )
         }
     };
     if sweep {
@@ -2007,7 +2009,11 @@ mod tests {
         // Without a highlight color the marked word keeps the text's color.
         assert!(e[3].ends_with("}AB"), "{}", e[3]);
         // Ticker: 91.8 px wide, from off the right edge to off the left one.
-        assert!(e[4].contains("\\move(1966,540,-46,540)"), "{}", e[4]);
+        assert!(
+            e[4].contains("\\fad(0,200)\\move(1966,540,-46,540)"),
+            "{}",
+            e[4]
+        );
         // chars-up: one rising event per letter, the second a step later.
         assert_eq!(e.len(), 9, "{:?}", e);
         assert!(e[5].contains("\\move(") && e[5].ends_with("}A"), "{}", e[5]);

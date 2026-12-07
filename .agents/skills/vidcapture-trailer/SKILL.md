@@ -134,7 +134,8 @@ text with `position: "top"` or `"bottom"`; fast cuts (1.5–2.5s).
   a `badge` makes a pill, `"radius": 12` rounds a `lower-third` or
   `caption`; `"marker": "#7c3aed"` sweeps a highlighter under the
   `**words**`; `chars-up` raises the letters one by one; `ticker` runs a
-  `caption` across the bottom for the whole text (a news crawl). Without the
+  `caption` across the bottom for the whole text (a news crawl) and fades
+  at the end. Without the
   file `--check` says `needs_font_file`.
 - Over busy footage give white text a `shadow` (`{ "blur": 12, "offset":
   [0, 8] }`) or a `stroke` rather than a box.
