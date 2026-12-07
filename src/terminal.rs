@@ -297,7 +297,7 @@ pub fn format_help_for(platform: Platform) -> String {
     help.push_str("        --size <WxH>         Render at this size instead of the timeline's.\n");
     help.push_str("        --variants <WxH,..>  One render per size: <name>_<W>x<H>.mp4.\n");
     help.push_str("        --web                Also <name>.web.mp4: at most 720p, small, fast start.\n");
-    help.push_str("        --gif                Also <name>.gif: 480 px wide, 12 fps.\n");
+    help.push_str("        --gif                Also <name>.gif: longer side up to 480 px, 12 fps.\n");
     help.push_str("        --webm               Also <name>.webm (VP9 + Opus).\n");
     help.push_str("        --poster <TIME>      Also <name>.poster.png: the frame at TIME.\n");
     help.push_str("    -v, --verbose            Show ffmpeg output.\n");

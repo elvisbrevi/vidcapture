@@ -809,7 +809,7 @@ pub struct Issue {
 }
 
 impl Issue {
-    fn new(
+    pub fn new(
         code: &'static str,
         path: impl Into<String>,
         message: impl Into<String>,

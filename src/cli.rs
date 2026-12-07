@@ -118,7 +118,7 @@ pub struct RenderArgs {
     #[arg(long)]
     pub web: bool,
 
-    /// Also write a GIF, 480 px wide at 12 fps: <name>.gif
+    /// Also write a GIF, at most 480 px on its longer side, 12 fps: <name>.gif
     #[arg(long)]
     pub gif: bool,
 

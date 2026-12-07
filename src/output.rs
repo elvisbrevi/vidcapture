@@ -142,7 +142,7 @@ pub fn resolve_label_output_path(source: &Path, output: Option<&Path>) -> anyhow
 /// Resolve the output path for a render: `<timeline-stem>.mp4` beside the
 /// timeline, or `<timeline-stem>_preview.mp4` for a preview.
 /// A `variant` size (`1080x1920`) is added to the name, a file name given in
-/// `output` included, so each size gets its own file.
+/// `output` included (with `preview` too), so each size gets its own file.
 pub fn resolve_render_output_path(
     timeline: &Path,
     output: Option<&Path>,
@@ -154,9 +154,9 @@ pub fn resolve_render_output_path(
         .flatten()
         .collect();
     match (output, variant) {
-        (Some(file), Some(size)) if !names_directory(file) => {
+        (Some(file), Some(_)) if !names_directory(file) => {
             let stem = file.file_stem().unwrap_or_default().to_string_lossy();
-            let file = file.with_file_name(format!("{stem}_{size}.mp4"));
+            let file = file.with_file_name(format!("{stem}_{}.mp4", suffix.join("_")));
             resolve_derived_output_path(timeline, Some(&file), "")
         }
         _ => resolve_derived_output_path(timeline, output, &suffix.join("_")),
@@ -750,7 +750,9 @@ mod tests {
         };
         assert_eq!(named(None, false), dir.join("promo_1080x1920.mp4"));
         assert_eq!(named(None, true), dir.join("promo_preview_1080x1920.mp4"));
-        assert_eq!(named(Some(&dir.join("out.mp4")), false), dir.join("out_1080x1920.mp4"));
+        let out = dir.join("out.mp4");
+        assert_eq!(named(Some(&out), false), dir.join("out_1080x1920.mp4"));
+        assert_eq!(named(Some(&out), true), dir.join("out_preview_1080x1920.mp4"));
         assert_eq!(named(Some(&dir), false), dir.join("promo_1080x1920.mp4"));
 
         let _ = std::fs::remove_dir_all(&dir);
