@@ -79,6 +79,11 @@ the current directory; created if missing; never overwrites).
   on Linux. Warnings before recording say which audio is missing; system
   audio needs a loopback device (`vidcapture help` prints the setup for this
   platform). Relay that to the user rather than retrying.
+- When the recording will become a demo or trailer, add `--log-input` (X11
+  and macOS; not with `-e`). It also writes `<name>.input.json` beside the
+  video, listed in `outputs`: the pointer path, clicks, and the times of key
+  presses (never which keys). `render` uses it to redraw the cursor and zoom
+  on clicks. On X11 the recording then has no cursor of its own.
 
 ## Cut
 

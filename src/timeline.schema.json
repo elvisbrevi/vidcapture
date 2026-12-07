@@ -76,6 +76,8 @@
           "fit": { "enum": ["contain", "cover"], "description": "contain letterboxes (default); cover fills the frame and crops." },
           "volume": { "type": "number", "minimum": 0, "maximum": 4, "description": "Volume of the clip's own audio. Default 1; 0 mutes it." },
           "speed": { "type": "number", "minimum": 0.5, "maximum": 8, "description": "Playback rate of a video clip. Default 1; 3 skims through typing or waiting. from/to still pick the source; the clip plays for (to - from) / speed, and zoom times are on that sped-up clock." },
+          "cursor": { "enum": ["show", "hide-idle", "none"], "description": "For a video recorded with `vidcapture start --log-input` (its <name>.input.json sits beside it): show (default) redraws a larger, smoothed pointer with a ripple on each click; hide-idle fades it out after 1.5s at rest; none draws nothing. The log also drives \"zoom\": \"auto\" (clicks and typing)." },
+          "input_offset": { "type": "number", "minimum": -2, "maximum": 2, "description": "Seconds added to the input log's times to line them up with the video, e.g. -0.2 if clicks show up late. Default 0." },
           "zoom": {
             "description": "\"auto\" zooms toward on-screen activity (cursor, typing). Or keyframes, measured from the clip's start, in order, not overlapping.",
             "oneOf": [

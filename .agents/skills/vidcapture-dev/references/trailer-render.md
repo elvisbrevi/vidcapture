@@ -156,3 +156,16 @@ reading frames or levels back, not by reading the filter docs.
   variant's size goes into the file name, including a file given with `-o`.
 - Missing `libvpx-vp9`/`libopus` shows up as `Unknown encoder '…'` and is
   mapped to an install hint in `run_ffmpeg`.
+
+## Input log and cursor
+
+- `start --log-input` polls (≈60 Hz) instead of hooking: libX11 opened with
+  `dlopen` (`XQueryPointer`, `XQueryKeymap`) on X11, CoreGraphics on macOS
+  (`CGEventSourceButtonState`, `CGEventSourceSecondsSinceLastEventType` for key
+  presses: times only, never which key). No build deps, no Input Monitoring.
+- x11grab gets `-draw_mouse 0`; avfoundation already leaves the pointer out.
+- The cursor ASS is applied to the clip's *source* frames (`source_filters`),
+  before speed, scale, frame and zoom, so it follows them all; its times are
+  log time + `input_offset` − the clip's `from`.
+- libass places a `\p1` drawing by its size from (0, 0): draw the ripple
+  circle in 0..2r, or `\an5` will not center it.

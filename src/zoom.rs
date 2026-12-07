@@ -12,6 +12,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use crate::ffmpeg::format_seconds;
+use crate::input_log::InputLog;
 use crate::timeline::{Ease, Fit, ZoomKey};
 
 /// Size of the difference frames analysed: small enough to read fast,
@@ -182,6 +183,73 @@ pub fn plan(samples: &[(f64, Option<Area>)], clip_length: f64) -> Vec<ZoomKey> {
     keys
 }
 
+/// `plan`'s keyframes, or with `fallback` and nothing to plan, the `drift`;
+/// `true` when it drifted.
+pub fn keys_or_drift(
+    samples: &[(f64, Option<Area>)],
+    clip_length: f64,
+    fallback: bool,
+) -> (Vec<ZoomKey>, bool) {
+    let keys = plan(samples, clip_length);
+    if keys.is_empty() && fallback {
+        return (drift(samples, clip_length), true);
+    }
+    (keys, false)
+}
+
+/// Half the side of the area a click or key press stands for.
+const POINTER_REACH: f64 = 0.04;
+
+/// Samples for `plan` from an input log instead of the footage: each click
+/// at its spot, and each key press where the last click put the caret (or
+/// the pointer, before any click). `begin` is the log time of the clip's first
+/// source frame; times come out on the clip's rendered clock.
+pub fn pointer_samples(
+    log: &InputLog,
+    begin: f64,
+    clip_length: f64,
+    speed: f64,
+) -> Vec<(f64, Option<Area>)> {
+    let fraction = |x: f64, y: f64| (x / log.screen[0].max(1.0), y / log.screen[1].max(1.0));
+    let area = |(x, y): (f64, f64)| {
+        Some((
+            (x - POINTER_REACH).max(0.0),
+            (y - POINTER_REACH).max(0.0),
+            (x + POINTER_REACH).min(1.0),
+            (y + POINTER_REACH).min(1.0),
+        ))
+    };
+    let mut events: Vec<(f64, (f64, f64))> = log
+        .clicks
+        .iter()
+        .map(|c| (c[0], fraction(c[1], c[2])))
+        .collect();
+    for &t in &log.keys {
+        let caret = log
+            .clicks
+            .iter()
+            .rev()
+            .find(|c| c[0] <= t)
+            .map(|c| fraction(c[1], c[2]))
+            .or_else(|| {
+                let m = log.moves.iter().rev().find(|m| m[0] <= t)?;
+                Some(fraction(m[1], m[2]))
+            });
+        if let Some(at) = caret {
+            events.push((t, at));
+        }
+    }
+    events.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // On another display (macOS reports global points), not on this recording.
+    let on_screen = |(x, y): (f64, f64)| (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y);
+    events
+        .into_iter()
+        .filter(|&(_, at)| on_screen(at))
+        .map(|(t, at)| ((t - begin) / speed, area(at)))
+        .filter(|(t, _)| (0.0..clip_length).contains(t))
+        .collect()
+}
+
 /// Fallback when `plan` finds nothing: zoom from 1 to `DRIFT_SCALE` over the
 /// whole clip toward the average center of the changes (or the middle), so
 /// one page switch does not outweigh a pane that scrolls all along.
@@ -287,6 +355,28 @@ mod tests {
         );
         assert_eq!(keys[0].center, Some((0.5, 0.57)));
         assert_eq!(drift(&[], 4.0)[0].center, Some((0.5, 0.5)));
+    }
+
+    /// Clicks zoom where they land; typing zooms where the last click put the
+    /// caret; nothing off the recorded screen counts.
+    #[test]
+    fn a_log_zooms_on_its_clicks_and_typing() {
+        let log = InputLog {
+            version: 1,
+            screen: [1000.0, 500.0],
+            moves: vec![[0.0, 100.0, 100.0]],
+            clicks: vec![[2.0, 800.0, 400.0], [2.1, 1500.0, 400.0]],
+            keys: vec![1.0, 2.5],
+        };
+        // The clip starts 0.5s into the log and plays at double speed.
+        let samples = pointer_samples(&log, 0.5, 5.0, 2.0);
+        let at =
+            |s: &(f64, Option<Area>)| (s.0, s.1.map(|a| ((a.0 + a.2) / 2.0, (a.1 + a.3) / 2.0)));
+        assert_eq!(at(&samples[0]), (0.25, Some((0.1, 0.2))));
+        assert_eq!(at(&samples[1]), (0.75, Some((0.8, 0.8))));
+        // The click on another display, and the typing after it, are not here.
+        assert_eq!(samples.len(), 2);
+        assert!(!plan(&samples, 5.0).is_empty());
     }
 
     fn frame_with_box(x0: usize, y0: usize, x1: usize, y1: usize) -> Vec<u8> {

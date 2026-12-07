@@ -14,6 +14,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::cli::{parse_ffmpeg_color, parse_timespec};
+use crate::input_log::{self, InputLog};
 
 // ---------------------------------------------------------------------------
 // The document as written
@@ -107,6 +108,8 @@ pub struct ClipSpec {
     pub transition: Option<TransitionSpec>,
     pub volume: Option<f64>,
     pub speed: Option<f64>,
+    pub cursor: Option<String>,
+    pub input_offset: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -382,6 +385,26 @@ pub struct Clip {
     /// Playback rate of a video clip: 2 plays its source range in half the
     /// time. `length` is already the rendered length.
     pub speed: f64,
+    /// The `start --log-input` log beside a video source, if there is one.
+    pub pointer: Option<Pointer>,
+}
+
+/// A video's input log and how to draw it.
+#[derive(Debug, Clone)]
+pub struct Pointer {
+    pub log: InputLog,
+    pub cursor: Cursor,
+    /// Seconds added to the log's times to line them up with the video.
+    pub offset: f64,
+    /// Where `render` wrote the cursor's ASS document for this clip.
+    pub ass: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Cursor {
+    Show,
+    HideIdle,
+    None,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1909,6 +1932,14 @@ fn resolve_clip(
         ));
     }
 
+    let pointer = resolve_pointer(
+        clip.cursor.as_deref(),
+        clip.input_offset,
+        &input,
+        path,
+        issues,
+    );
+
     if issues.len() > before {
         return None;
     }
@@ -1924,7 +1955,90 @@ fn resolve_clip(
         transition,
         volume,
         speed,
+        pointer,
     })
+}
+
+/// Read the input log beside a video source, and the clip's `cursor` and
+/// `input_offset` for it.
+fn resolve_pointer(
+    cursor: Option<&str>,
+    input_offset: Option<f64>,
+    input: &ClipInput,
+    path: &str,
+    issues: &mut Vec<Issue>,
+) -> Option<Pointer> {
+    let wants = cursor.is_some() || input_offset.is_some();
+    let cursor = match cursor {
+        None | Some("show") => Cursor::Show,
+        Some("hide-idle") => Cursor::HideIdle,
+        Some("none") => Cursor::None,
+        Some(other) => {
+            issues.push(Issue::new(
+                "invalid_cursor",
+                format!("{}.cursor", path),
+                format!("Unknown cursor '{}'.", other),
+                "Use show (default), hide-idle (hidden while it rests), or none.",
+            ));
+            Cursor::Show
+        }
+    };
+    let offset = input_offset.unwrap_or(0.0);
+    if !(-2.0..=2.0).contains(&offset) {
+        issues.push(Issue::new(
+            "invalid_input_offset",
+            format!("{}.input_offset", path),
+            format!("input_offset {} is out of range.", offset),
+            "Seconds from -2 to 2; -0.2 draws the cursor and clicks 0.2s earlier.",
+        ));
+    }
+    let log_path = match input {
+        ClipInput::Video { path: video, .. } => {
+            Some(input_log::sidecar_path(video)).filter(|p| p.is_file())
+        }
+        _ => None,
+    };
+    let Some(log_path) = log_path else {
+        if wants {
+            issues.push(Issue::new(
+                "no_input_log",
+                format!("{}.cursor", path),
+                "cursor and input_offset need the input log beside the video source.",
+                "Record with `vidcapture start --log-input`, which writes <name>.input.json next to <name>.mp4.",
+            ));
+        }
+        return None;
+    };
+    let log = std::fs::read_to_string(&log_path)
+        .map_err(|e| e.to_string())
+        .and_then(|json| serde_json::from_str::<InputLog>(&json).map_err(|e| e.to_string()));
+    match log {
+        Ok(log) => Some(Pointer {
+            log,
+            cursor,
+            offset,
+            ass: None,
+        }),
+        // Only a clip that asked for the log fails on it; others render as before.
+        Err(e) if !wants => {
+            crate::terminal::print_warning(&format!(
+                "{}: ignoring {}, which is not a readable input log: {}",
+                path,
+                log_path.display(),
+                e
+            ));
+            None
+        }
+        Err(e) => {
+            issues.push(Issue::new(
+                "invalid_input_log",
+                format!("{}.source", path),
+                format!("Cannot read {}: {}", log_path.display(), e),
+                "Record it again with `vidcapture start --log-input`, or delete it to render without it.",
+            ));
+            None
+        }
+    }
 }
 
 fn resolve_zoom(
@@ -3059,6 +3173,52 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_video_picks_up_the_input_log_beside_it() {
+        let dir = std::env::temp_dir().join("vidcapture_timeline_input_log");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("rec.mp4"), b"").unwrap();
+        std::fs::write(
+            dir.join("rec.input.json"),
+            r#"{"version":1,"screen":[1280,720],"moves":[[0.1,5,5]],"clicks":[],"keys":[]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("bad.mp4"), b"").unwrap();
+        std::fs::write(dir.join("bad.input.json"), b"{").unwrap();
+        std::fs::write(dir.join("plain.mp4"), b"").unwrap();
+        let probe = |_: &Path| -> Result<MediaInfo, String> {
+            Ok(MediaInfo {
+                duration: Some(Duration::from_secs(10)),
+                has_audio: false,
+                size: Some((1280, 720)),
+            })
+        };
+        let json = r##"{"clips":[{"source":"rec.mp4","cursor":"hide-idle","input_offset":-0.2},{"source":"plain.mp4"}]}"##;
+        let t = resolve(parse(json).unwrap(), &dir, &probe).unwrap();
+        let p = t.clips[0].pointer.as_ref().unwrap();
+        assert_eq!(
+            (p.cursor, p.offset, p.log.moves.len()),
+            (Cursor::HideIdle, -0.2, 1)
+        );
+        assert!(t.clips[1].pointer.is_none());
+
+        let json = r##"{"clips":[{"source":"bad.mp4"}]}"##;
+        assert!(resolve(parse(json).unwrap(), &dir, &probe).is_ok());
+        let json = r##"{"clips":[{"source":"bad.mp4","cursor":"show"},{"source":"plain.mp4","cursor":"show"},
+                                 {"source":"rec.mp4","cursor":"spin","input_offset":5}]}"##;
+        let issues = resolve(parse(json).unwrap(), &dir, &probe).unwrap_err();
+        let codes: Vec<_> = issues.iter().map(|i| i.code).collect();
+        assert_eq!(
+            codes,
+            [
+                "invalid_input_log",
+                "no_input_log",
+                "invalid_cursor",
+                "invalid_input_offset"
+            ]
+        );
     }
 
     #[test]
