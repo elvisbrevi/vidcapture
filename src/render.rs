@@ -280,6 +280,19 @@ fn run_ffmpeg(cmd: std::process::Command, output_path: &Path, verbose: bool) -> 
             platform.ffmpeg_install_command()
         );
     }
+    for (filter, wants) in [
+        ("lut3d", "a color-grade with a lut"),
+        ("tmix", "motion-blur"),
+        ("rgbashift", "glitch and chromatic"),
+        ("colorbalance", "a color-grade preset"),
+    ] {
+        if stderr.contains(&format!("No such filter: '{filter}'")) {
+            anyhow::bail!(
+                "This ffmpeg has no {filter} filter, which {wants} needs. Update ffmpeg: {}",
+                platform.ffmpeg_install_command()
+            );
+        }
+    }
     if stderr.contains("No such filter: 'gradients'") {
         anyhow::bail!(
             "This ffmpeg is older than 4.4 and has no gradients filter, which an aurora background needs. Update ffmpeg: {}",

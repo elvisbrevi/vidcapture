@@ -125,7 +125,7 @@
           "preset": { "enum": ["hero", "title", "subtitle", "lower-third", "caption", "kicker", "split", "stat", "badge"], "description": "hero: huge, centered. title (default): large, centered. subtitle: medium, under the center. lower-third: bold on an accent box, bottom left. caption: on a dark box, bottom center. kicker: small, spaced, top center. split: two lines, a kicker over a hero (\"MEET\\nKuroko\"). stat: two lines, a big number over a small label (\"4 h\\nsaved every week\"). badge: a small tag on an accent box above a centered title (\"NEW\")." },
           "animate": { "enum": ["none", "fade", "pop", "slide-up", "slide-left", "typewriter", "glitch", "focus", "blur-in", "zoom-out", "scale-down", "words", "mask-reveal", "counter", "chars-up", "ticker"], "description": "Entrance animation. blur-in is focus and scale-down is zoom-out. words: one word after another. mask-reveal: rises from behind a line. counter: the first number counts up from 0. chars-up: letters rise one after another. ticker: crosses the frame right to left for the whole text, then fades (exit fade or none only). chars-up and ticker need the font in `fonts`. Default fade." },
           "exit": { "enum": ["fade", "none", "slide-down", "slide-left", "pop", "blur"], "description": "How the text leaves, independent of its entrance. Default fade." },
-          "position": { "enum": ["top-left", "top", "top-right", "left", "center", "right", "bottom-left", "bottom", "bottom-right"], "description": "Overrides the preset's placement." },
+          "position": { "enum": ["top-left", "top", "top-right", "left", "center", "right", "bottom-left", "bottom", "bottom-right", "bar-top", "bar-bottom"], "description": "Overrides the preset's placement. bar-top and bar-bottom center the text in the bar on that edge, which must cover the text's whole time." },
           "color": { "type": "string", "description": "Text color: #RRGGBB[@alpha], white or black. Default white." },
           "accent": { "type": "string", "description": "Box color for lower-third and caption, outline color otherwise." },
           "size": { "type": "integer", "minimum": 1, "description": "Font size in output pixels, overriding the preset." },
@@ -153,10 +153,13 @@
           "from": { "$ref": "#/$defs/clockTime" },
           "to": { "$ref": "#/$defs/clockTime" },
           "length": { "$ref": "#/$defs/time" },
-          "color": { "$ref": "#/$defs/color", "description": "Default #000000@0.6." },
+          "color": { "oneOf": [ { "$ref": "#/$defs/color" }, { "type": "array", "items": { "$ref": "#/$defs/color" }, "minItems": 2, "maxItems": 2 } ], "description": "Default #000000@0.6. Two colors blend from the outer edge to the inner one: [\"#000000\", \"#000000@0\"] fades into the picture." },
           "position": { "enum": ["top", "center", "bottom"], "description": "Default bottom." },
           "height": { "type": "integer", "minimum": 1, "description": "Pixels. Default a tenth of the frame height." },
-          "animate": { "enum": ["none", "slide"], "description": "slide sweeps the bar in from the left and out to the right." }
+          "animate": { "enum": ["none", "slide", "close"], "description": "slide sweeps the bar across (see direction); close grows a top or bottom bar from its edge and shrinks it back." },
+          "direction": { "enum": ["left", "right"], "description": "Where a slide comes in from. Default left." },
+          "over": { "$ref": "#/$defs/time", "description": "How long the entrance and the exit take, at most half the bar's length. Default a third of it, up to 0.35s." },
+          "accent": { "type": "object", "additionalProperties": false, "properties": { "color": { "$ref": "#/$defs/color", "description": "Default #ffffff." }, "width": { "type": "integer", "minimum": 1, "maximum": 40, "description": "Pixels. Default 3." } }, "description": "A thin line along the edge facing the picture." }
         }
       }
     },
@@ -189,10 +192,18 @@
         "additionalProperties": false,
         "required": ["type"],
         "properties": {
-          "type": { "enum": ["glitch", "shake", "flash", "vignette", "grain", "blur", "mono"] },
+          "type": { "enum": ["glitch", "shake", "flash", "vignette", "grain", "blur", "mono", "zoom-punch", "chromatic", "light-leak", "motion-blur", "color-grade", "spotlight"], "description": "zoom-punch: a quick 1 → 1.04 → 1 zoom (put it on a hit). chromatic: thin color fringes. light-leak: a warm glow drifting across. motion-blur: blends 3 frames, for fast zooms and cuts. color-grade: a preset or a lut. spotlight: darkens all but `rect`." },
           "from": { "$ref": "#/$defs/clockTime" },
           "to": { "$ref": "#/$defs/clockTime" },
-          "length": { "$ref": "#/$defs/time" }
+          "length": { "$ref": "#/$defs/time" },
+          "strength": { "type": "number", "minimum": 0, "maximum": 1, "description": "Default 1, the full effect. Grain, glitch, blur, flash, chromatic, shake and zoom-punch scale their amount; the rest are mixed with the untouched picture." },
+          "fade_in": { "$ref": "#/$defs/time", "description": "Ramp the effect in. Not for zoom-punch." },
+          "fade_out": { "$ref": "#/$defs/time", "description": "Ramp the effect out. Not for zoom-punch." },
+          "frequency": { "type": "number", "minimum": 0.1, "maximum": 5, "description": "Shake only: speed, 1 normal." },
+          "preset": { "enum": ["teal-orange", "warm", "cool", "contrast"], "description": "color-grade only." },
+          "lut": { "type": "string", "description": "color-grade only: a .cube 3D LUT file, instead of preset." },
+          "rect": { "type": "array", "items": { "type": "number", "minimum": 0, "maximum": 1 }, "minItems": 4, "maxItems": 4, "description": "spotlight only, required: the lit area [x, y, width, height] as fractions of the frame." },
+          "radius": { "type": "number", "minimum": 0, "maximum": 500, "description": "spotlight only: corner radius of the lit area in pixels. Default 24." }
         }
       }
     }

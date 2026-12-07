@@ -12,8 +12,9 @@ use std::time::Duration;
 
 use crate::ffmpeg::{escape_filter_value, format_seconds};
 use crate::timeline::{
-    Animate, AssColor, AudioInput, AudioLayer, Backdrop, Bar, BarPosition, Clip, ClipInput, Ease,
-    EffectKind, Exit, Fit, Frame, Preset, Sfx, Text, TextShadow, Timeline, Titlebar, ZoomKey,
+    Animate, AssColor, AudioInput, AudioLayer, Backdrop, Bar, BarAnimate, BarPosition, Clip,
+    ClipInput, Ease, EffectKind, Exit, Fit, Frame, Grade, Preset, Sfx, Text, TextShadow, Timeline,
+    Titlebar, ZoomKey,
 };
 
 /// Where the caller copies the timeline's `fonts` for the ASS document at
@@ -557,27 +558,70 @@ pub fn build_render_filter(
 
     // Bars: a color strip overlaid for its window.
     for (j, bar) in t.bars.iter().enumerate() {
-        let y = match bar.position {
-            BarPosition::Top => "0".to_string(),
-            BarPosition::Center => format!("{}", (h - bar.height) / 2),
-            BarPosition::Bottom => format!("{}", h - bar.height),
+        let hh = bar.height;
+        let rest = match bar.position {
+            BarPosition::Top => 0,
+            BarPosition::Center => (h - hh) / 2,
+            BarPosition::Bottom => h - hh,
         };
         let (a0, a1) = (
             bar.start.as_secs_f64(),
             (bar.start + bar.length).as_secs_f64(),
         );
-        let x = if bar.slide {
-            let d = (bar.length.as_secs_f64() / 3.0).min(0.35);
-            let enter = ease(Ease::Smooth, &progress(a0, d));
-            let leave = ease(Ease::Smooth, &progress(a1 - d, d));
-            format!("'if(lt(t,{a0:.3}+{d:.3}),-W+W*{enter},W*{leave})'")
-        } else {
-            "0".to_string()
+        let d = bar
+            .over
+            .map_or((bar.length.as_secs_f64() / 3.0).min(0.35), |o| {
+                o.as_secs_f64()
+            });
+        let enter = ease(Ease::Smooth, &progress(a0, d));
+        let leave = ease(Ease::Smooth, &progress(a1 - d, d));
+        let x = match bar.animate {
+            BarAnimate::Slide => format!("'if(lt(t,{a0:.3}+{d:.3}),-W+W*{enter},W*{leave})'"),
+            BarAnimate::SlideRight => format!("'if(lt(t,{a0:.3}+{d:.3}),W-W*{enter},-W*{leave})'"),
+            _ => "0".to_string(),
         };
-        parts.push(format!(
-            "color=c={}:s={}x{}:r={}:d={},format=rgba[bar{}]",
-            bar.color, w, bar.height, fps, total, j
-        ));
+        let y = match (bar.animate, bar.position) {
+            (BarAnimate::Close, BarPosition::Top) => format!("'-{hh}*(1-{enter}+{leave})'"),
+            (BarAnimate::Close, _) => format!("'H-{hh}*({enter}-{leave})'"),
+            _ => rest.to_string(),
+        };
+        // The accent runs along the edge that faces the picture.
+        let accent = bar.accent.as_ref().map_or(String::new(), |(c, aw)| {
+            let edges: &[u32] = match bar.position {
+                BarPosition::Top => &[hh.saturating_sub(*aw)],
+                BarPosition::Bottom => &[0],
+                BarPosition::Center => &[0, hh.saturating_sub(*aw)],
+            };
+            edges
+                .iter()
+                .map(|y| format!(",drawbox=x=0:y={y}:w=iw:h={aw}:color={c}:t=fill"))
+                .collect()
+        });
+        let source = match bar.gradient {
+            None => format!(
+                "color=c={}:s={}x{}:r={}:d={},format=rgba{accent}",
+                bar.color, w, hh, fps, total
+            ),
+            Some([outer, inner]) => {
+                // p runs 0 at the outer edge to 1 at the inner one.
+                let p = match bar.position {
+                    BarPosition::Bottom => "(H-1-Y)/H",
+                    _ => "Y/H",
+                };
+                let mix = |o: u8, i: u8| format!("{o}+({})*{p}", i as i32 - o as i32);
+                still(
+                    &format!(
+                        "color=c=black:s={w}x{hh}:r={fps}:d=1,format=rgba,geq=r='{}':g='{}':b='{}':a='{}'{accent}",
+                        mix(outer.r, inner.r),
+                        mix(outer.g, inner.g),
+                        mix(outer.b, inner.b),
+                        mix(255 - outer.alpha, 255 - inner.alpha)
+                    ),
+                    &total,
+                )
+            }
+        };
+        parts.push(format!("{source}[bar{j}]"));
         let nv = format!("vb{}", j);
         parts.push(format!(
             "[{v}][bar{j}]overlay=x={x}:y={y}:enable='between(t,{a0:.3},{a1:.3})'[{nv}]"
@@ -602,32 +646,171 @@ pub fn build_render_filter(
         }
         chain.push(filter);
     }
-    for e in &t.effects {
+    for (j, e) in t.effects.iter().enumerate() {
         let (a0, a1) = (e.start.as_secs_f64(), (e.start + e.length).as_secs_f64());
         let on = format!("enable='between(t,{a0:.3},{a1:.3})'");
-        chain.push(match e.kind {
-            EffectKind::Glitch => {
-                let s = (w / 120).max(2);
-                format!("rgbashift=rh=-{s}:bh={s}:{on},noise=alls=40:allf=t:{on}")
+        let sv = e.strength;
+        let (fi, fo) = (e.fade_in.as_secs_f64(), e.fade_out.as_secs_f64());
+        // 0..1 over the window: ramps up over fade_in, down over fade_out.
+        let fade = |t: &str| {
+            let mut f = String::from("1");
+            if fi > 0.0 {
+                write!(f, "*clip(({t}-{a0:.3})/{fi:.3},0,1)").unwrap();
             }
-            // shortcut: crop cannot be gated by `enable`, so shake trims a 1%
-            // border from the whole video and moves only inside its window.
-            EffectKind::Shake => {
-                let m = (w / 100).max(2);
-                format!(
-                    "crop=w=iw-{d}:h=ih-{d}:x='{m}+{m}*sin(t*53)*between(t,{a0:.3},{a1:.3})':y='{m}+{m}*cos(t*47)*between(t,{a0:.3},{a1:.3})',scale={w}:{h}",
-                    d = 2 * m
+            if fo > 0.0 {
+                write!(f, "*clip(({a1:.3}-{t})/{fo:.3},0,1)").unwrap();
+            }
+            f
+        };
+        let faded = fi > 0.0 || fo > 0.0;
+        // Effects whose strength scales the effect itself; the rest are
+        // mixed with the untouched picture by `strength`.
+        let (fx, mixed) = match e.kind {
+            EffectKind::Glitch => {
+                let s = round3((w / 120).max(2) as f64 * sv);
+                (
+                    vec![
+                        format!("rgbashift=rh=-{s:.0}:bh={s:.0}"),
+                        format!("noise=alls={}:allf=t", round3(40.0 * sv)),
+                    ],
+                    false,
                 )
             }
-            EffectKind::Flash => format!(
-                "eq=brightness='0.6*(1-clip((t-{a0:.3})/{:.3},0,1))':eval=frame:{on}",
-                e.length.as_secs_f64()
+            EffectKind::Flash => (
+                vec![format!(
+                    "eq=brightness='{}*(1-clip((t-{a0:.3})/{:.3},0,1))':eval=frame",
+                    round3(0.6 * sv),
+                    e.length.as_secs_f64()
+                )],
+                false,
             ),
-            EffectKind::Vignette => format!("vignette=angle=PI/4:{on}"),
-            EffectKind::Grain => format!("noise=alls=18:allf=t+u:{on}"),
-            EffectKind::Blur => format!("gblur=sigma=20:{on}"),
-            EffectKind::Mono => format!("hue=s=0:{on}"),
-        });
+            EffectKind::Grain => (
+                vec![format!("noise=alls={}:allf=t+u", round3(18.0 * sv))],
+                false,
+            ),
+            EffectKind::Blur => (vec![format!("gblur=sigma={}", round3(20.0 * sv))], false),
+            EffectKind::Chromatic => {
+                let s = ((w as f64 / 320.0) * sv).round().max(1.0);
+                (vec![format!("rgbashift=rh=-{s}:bh={s}")], false)
+            }
+            EffectKind::Vignette => (vec!["vignette=angle=PI/4".to_string()], true),
+            EffectKind::Mono => (vec!["hue=s=0".to_string()], true),
+            EffectKind::MotionBlur => (vec!["tmix=frames=3".to_string()], true),
+            EffectKind::ColorGrade => (
+                vec![match e
+                    .grade
+                    .as_ref()
+                    .expect("validated: color-grade has a grade")
+                {
+                    Grade::Lut(path) => {
+                        format!(
+                            "lut3d=file={}",
+                            escape_filter_value(&path.to_string_lossy())
+                        )
+                    }
+                    Grade::TealOrange => "colorbalance=rs=-0.1:bs=0.12:rh=0.1:bh=-0.1".to_string(),
+                    Grade::Warm => "colorbalance=rm=0.08:bm=-0.08:rh=0.05:bh=-0.05".to_string(),
+                    Grade::Cool => "colorbalance=rm=-0.06:bm=0.08:rh=-0.04:bh=0.05".to_string(),
+                    Grade::Contrast => "eq=contrast=1.15:saturation=1.15".to_string(),
+                }],
+                true,
+            ),
+            // Built below from their own sources.
+            EffectKind::Shake
+            | EffectKind::ZoomPunch
+            | EffectKind::LightLeak
+            | EffectKind::Spotlight => (vec![], true),
+        };
+        // An effect at full strength without fades stays a filter in the
+        // chain, gated by `enable`, exactly as before strength existed.
+        if !faded && !fx.is_empty() && (!mixed || sv == 1.0) {
+            chain.extend(fx.iter().map(|f| format!("{f}:{on}")));
+            continue;
+        }
+        if !chain.is_empty() {
+            parts.push(format!("[{v}]{}[vc{j}]", chain.join(",")));
+            chain.clear();
+            v = format!("vc{j}");
+        }
+        parts.push(format!("[{v}]split=2[ea{j}][eb{j}]"));
+        let len = round3(e.length.as_secs_f64());
+        let effect = match e.kind {
+            EffectKind::Shake => {
+                // A copy 2% larger moves inside the frame, so no border shows.
+                let m = round3(w as f64 * 0.01 * sv);
+                let f = e.frequency;
+                let amp = format!("{m}*{}", fade("t"));
+                format!(
+                    "[eb{j}]scale=trunc(iw*1.02/2)*2:trunc(ih*1.02/2)*2,crop={w}:{h}:x='(iw-ow)/2+{amp}*sin(t*{:.2})':y='(ih-oh)/2+{amp}*cos(t*{:.2})'[ef{j}]",
+                    53.0 * f,
+                    47.0 * f
+                )
+            }
+            EffectKind::ZoomPunch => {
+                let half = e.length / 2;
+                let key = |at: Duration, scale: f64| crate::timeline::ZoomKey {
+                    at,
+                    over: half,
+                    scale,
+                    center: None,
+                    ease: Ease::Smooth,
+                };
+                let keys = [key(e.start, 1.0 + 0.04 * sv), key(e.start + half, 1.0)];
+                format!("[eb{j}]{}[ef{j}]", &zoom_filter(&keys, w, h)[1..])
+            }
+            EffectKind::LightLeak => {
+                // A warm glow drawn once, drifting across the frame.
+                let glow = format!(
+                    "color=c=black:s={w}x{h}:r={fps}:d=1,format=rgba,geq=r=255:g=150:b=70:a='210*pow(clip(1-hypot(X-W/2,Y-H/3)/(W/2),0,1),2)'"
+                );
+                parts.push(format!(
+                    "{},setpts=PTS+{a0:.3}/TB[lk{j}]",
+                    still(&glow, &len.to_string())
+                ));
+                format!(
+                    "[eb{j}][lk{j}]overlay=x='-W/2+W*(t-{a0:.3})/{len}':y=0:eof_action=pass[ef{j}]"
+                )
+            }
+            EffectKind::Spotlight => {
+                let (r, radius) = e.spot.expect("validated: spotlight has a rect");
+                let px = |f: f64, of: u32| (f * of as f64).round() as i64;
+                let lit = rounded(
+                    px(r[0], w),
+                    px(r[1], h),
+                    px(r[2], w),
+                    px(r[3], h),
+                    radius as i64,
+                );
+                let mask = format!(
+                    "color=c=black:s={w}x{h}:r={fps}:d=1,format=rgba,geq=r=0:g=0:b=0:a='170*(1-{lit})',gblur=sigma=10"
+                );
+                parts.push(format!(
+                    "{},setpts=PTS+{a0:.3}/TB[sp{j}]",
+                    still(&mask, &len.to_string())
+                ));
+                format!("[eb{j}][sp{j}]overlay=eof_action=pass[ef{j}]")
+            }
+            _ => format!("[eb{j}]{}[ef{j}]", fx.join(",")),
+        };
+        parts.push(effect);
+        // The weight of the effect in the mix: strength for mixed effects,
+        // and the fades for all. Outside its window `enable` passes the
+        // first input, the untouched picture.
+        let weight = if mixed && !matches!(e.kind, EffectKind::Shake | EffectKind::ZoomPunch) {
+            sv
+        } else {
+            1.0
+        };
+        let mix = if faded && e.kind != EffectKind::Shake {
+            let k = format!("{weight}*{}", fade("T"));
+            format!("blend=all_expr='B*{k}+A*(1-{k})'")
+        } else if weight < 1.0 {
+            format!("blend=all_mode=normal:all_opacity={}", round3(1.0 - weight))
+        } else {
+            "overlay=0:0".to_string()
+        };
+        parts.push(format!("[ea{j}][ef{j}]{mix}:{on}[vx{j}]"));
+        v = format!("vx{j}");
     }
     if quality == Quality::Preview {
         chain.push(format!("scale=-2:{},fps={}", PREVIEW_HEIGHT, PREVIEW_FPS));
@@ -665,6 +848,11 @@ pub fn build_render_filter(
 }
 
 /// Mix `labels` into one stream named `name`; a single label passes through.
+/// `x` with at most 3 decimals, for filter arguments.
+fn round3(x: f64) -> f64 {
+    (x * 1000.0).round() / 1000.0
+}
+
 fn mix(parts: &mut Vec<String>, labels: &[String], name: &str) -> String {
     if labels.len() == 1 {
         return labels[0].clone();
@@ -1167,7 +1355,24 @@ fn text_events(text: &Text, t: &Timeline) -> Vec<(Duration, Duration, u8, String
     let align = text.align.unwrap_or(s.align);
     let size = text.size.map_or(s.size * h, f64::from);
     let dx = text.offset.0 * w;
-    let dy = text.offset.1 * h + bar_shift(text, align, s.margin_y * h, &t.bars, h);
+    let mut dy = text.offset.1 * h + bar_shift(text, align, s.margin_y * h, &t.bars, h);
+    // `bar-top`/`bar-bottom`: centered in the tallest such bar it is in.
+    if let Some(edge) = text.bar {
+        let bar = t
+            .bars
+            .iter()
+            .filter(|b| {
+                b.position == edge
+                    && b.start <= text.start
+                    && text.start + text.length <= b.start + b.length
+            })
+            .map(|b| b.height as f64)
+            .fold(0.0, f64::max);
+        dy += match edge {
+            BarPosition::Top => bar / 2.0 - h / 2.0,
+            _ => h / 2.0 - bar / 2.0,
+        };
+    }
     let chars = segments(
         &text.text,
         text.highlight.is_some() || text.marker.is_some(),
@@ -2024,6 +2229,55 @@ mod tests {
         );
         // A box narrower than it is tall rounds into a circle, not a bowtie.
         assert!(e[7].contains("}m 19.9 0 l 19.9 0"), "{}", e[7]);
+    }
+
+    #[test]
+    fn effects_take_strength_and_fades_and_bars_animate_from_their_edge() {
+        let g = graph(&timeline(
+            r##"{"size":"640x360","clips":[{"color":"#000000","length":4}],
+                "bars":[{"position":"top","height":40,"color":["#000000","#000000@0"],"animate":"close","from":0,"to":2},
+                        {"position":"bottom","height":30,"animate":"slide","direction":"right","over":0.5,"accent":{"color":"#ff0000","width":2},"from":0,"to":2}],
+                "effects":[{"type":"vignette","from":0,"to":1},
+                           {"type":"vignette","from":0,"to":1,"strength":0.5},
+                           {"type":"grain","from":1,"to":2,"strength":0.5,"fade_in":0.5},
+                           {"type":"shake","from":2,"to":3,"frequency":2},
+                           {"type":"spotlight","from":3,"to":4,"rect":[0.25,0.25,0.5,0.5]}]}"##,
+        ));
+        // Close: the top bar slides down from above the frame, and back.
+        assert!(g.contains("overlay=x=0:y='-40*(1-"), "{g}");
+        // A gradient bar is drawn once; the accent sits on the inner edge.
+        assert!(
+            g.contains("geq=r='0+(0)*Y/H'") && g.contains("a='255+(-255)*Y/H'"),
+            "{g}"
+        );
+        assert!(g.contains("drawbox=x=0:y=0:w=iw:h=2:color=#ff0000"), "{g}");
+        assert!(g.contains("overlay=x='if(lt(t,0.000+0.500),W-W*"), "{g}");
+        // Full strength stays a filter in the chain; less is mixed in.
+        assert!(
+            g.contains("vignette=angle=PI/4:enable='between(t,0.000,1.000)'"),
+            "{g}"
+        );
+        assert!(
+            g.contains(
+                "[ea1][ef1]blend=all_mode=normal:all_opacity=0.5:enable='between(t,0.000,1.000)'"
+            ),
+            "{g}"
+        );
+        // Grain scales its noise and fades in over T.
+        assert!(g.contains("[eb2]noise=alls=9:allf=t+u[ef2]"), "{g}");
+        assert!(g.contains("[ea2][ef2]blend=all_expr='B*1*1*clip((T-1.000)/0.500,0,1)+A*(1-1*1*clip((T-1.000)/0.500,0,1))'"), "{g}");
+        // Shake moves a copy 2% larger instead of cropping the whole video.
+        assert!(g.contains("scale=trunc(iw*1.02/2)*2:trunc(ih*1.02/2)*2,crop=640:360:x='(iw-ow)/2+6.4*1*sin(t*106.00)'"), "{g}");
+        // Spotlight: a mask drawn once, placed at the effect's start.
+        assert!(
+            g.contains("setpts=PTS+3.000/TB[sp4]") && g.contains("[eb4][sp4]overlay"),
+            "{g}"
+        );
+        // A full replacement is overlaid in its window, the picture outside.
+        assert!(
+            g.contains("[ea3][ef3]overlay=0:0:enable='between(t,2.000,3.000)'[vx3]"),
+            "{g}"
+        );
     }
 
     #[test]
