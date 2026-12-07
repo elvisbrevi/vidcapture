@@ -1052,7 +1052,12 @@ fn render(
     if from == 0 {
         open(&mut out, 0);
     }
-    let mut lit = false;
+    // The color the previous part left on.
+    let mut lit = chars[..from]
+        .iter()
+        .rev()
+        .find(|c| c.0 != '\n')
+        .is_some_and(|c| c.1);
     for &(c, on) in &chars[from..to] {
         if c == '\n' {
             out.push_str("\\N");
@@ -1167,7 +1172,7 @@ fn line_events(
         _ => (len_ms / 4).min(300),
     };
     let out = if text.exit == Exit::Fade { fade_out } else { 0 };
-    let base_color = text.color.unwrap_or(WHITE);
+    let base_color = shadow.map_or(text.color.unwrap_or(WHITE), |sh| sh.color);
 
     let mut tags = format!("\\an{}", align);
     if let Some(c) = text.color {
@@ -1220,6 +1225,9 @@ fn line_events(
             c.b, c.g, c.r, c.alpha, sh.blur
         )
         .unwrap();
+    } else if text.shadow.is_some() {
+        // The blurred copy replaces the style's hard shadow.
+        tags.push_str("\\shad0");
     }
 
     // Where libass anchors the text for this alignment, for \move and \pos.
@@ -1327,18 +1335,32 @@ fn line_events(
                     !chars[i].0.is_whitespace() && (i == 0 || chars[i - 1].0.is_whitespace())
                 })
                 .collect();
-            let step = (len_ms / 2 / starts.len().max(1) as u64).min(250);
-            let alpha = shadow.map_or(0, |sh| sh.color.alpha);
+            let shown_ms = len_ms - exit_ms;
+            let step = (shown_ms.saturating_sub(200) / starts.len().max(1) as u64).min(250);
+            // Hide everything, then bring back each alpha as it was set:
+            // fill, outline or box, and shadow.
+            let restore = match shadow {
+                Some(sh) => format!("\\1a&H{:02X}&", sh.color.alpha),
+                None => format!(
+                    "\\1a&H{:02X}&\\3a&H{:02X}&\\4a&H60&",
+                    text.color.map_or(0, |c| c.alpha),
+                    text.stroke
+                        .map(|st| st.0)
+                        .or(text.accent)
+                        .unwrap_or(s.accent)
+                        .alpha
+                ),
+            };
             let mut body = draw(chars, 0, starts.first().copied().unwrap_or(0));
             for (k, &from) in starts.iter().enumerate() {
                 let to = starts.get(k + 1).copied().unwrap_or(chars.len());
                 let t0 = k as u64 * step;
                 write!(
                     body,
-                    "{{\\alpha&HFF&\\t({},{},\\alpha&H{:02X}&)}}{}",
+                    "{{\\alpha&HFF&\\t({},{},{})}}{}",
                     t0,
                     t0 + 200,
-                    alpha,
+                    restore,
                     draw(chars, from, to)
                 )
                 .unwrap();
@@ -1681,7 +1703,7 @@ mod tests {
         // The text: words revealed in turn, the highlight switched on and off.
         assert!(e[2].contains("\\fnInter\\b900"), "{}", e[2]);
         assert!(
-            e[2].ends_with("{\\alpha&HFF&\\t(0,200,\\alpha&H00&)}Hi {\\alpha&HFF&\\t(250,450,\\alpha&H00&)}{\\1c&H0000FF&}you"),
+            e[2].ends_with("{\\alpha&HFF&\\t(0,200,\\1a&H00&\\3a&H00&\\4a&H60&)}Hi {\\alpha&HFF&\\t(250,450,\\1a&H00&\\3a&H00&\\4a&H60&)}{\\1c&H0000FF&}you"),
             "{}",
             e[2]
         );

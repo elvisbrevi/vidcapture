@@ -912,6 +912,16 @@ pub fn resolve(
                 format!("Not a font file: {}", file.display()),
                 "List .ttf, .otf or .ttc files, relative to the timeline's folder; refer to them by family name in `font`.",
             ));
+        } else if fonts
+            .iter()
+            .any(|f: &PathBuf| f.file_name() == file.file_name())
+        {
+            issues.push(Issue::new(
+                "invalid_font_file",
+                format!("fonts[{}]", i),
+                format!("Another font file has the name {}.", file.display()),
+                "Rename one: the fonts are loaded from one folder.",
+            ));
         } else {
             fonts.push(file);
         }
@@ -1763,12 +1773,19 @@ fn resolve_text(t: TextSpec, path: &str, clock: &Clock, issues: &mut Vec<Issue>)
         );
         bad(
             issues,
-            lh.is_none(),
-            "line_height",
-            "line_height does not apply to split and stat texts.".into(),
-            "Remove it.",
+            lh.is_none() && t.size.is_none() && ls.is_none(),
+            "preset",
+            "line_height, size and letter_spacing do not apply to split and stat texts.".into(),
+            "Remove them; each line takes its preset's size.",
         );
     }
+    bad(
+        issues,
+        lh.is_none() || animate != Some(Animate::Counter),
+        "line_height",
+        "A counter cannot use line_height.".into(),
+        "Remove line_height.",
+    );
     let offset = t.offset.unwrap_or([0.0, 0.0]);
     bad(
         issues,
