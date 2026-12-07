@@ -196,9 +196,15 @@ vidcapture zoom demo.mp4 --from 12s --to 20s   # auto-zoom keyframes to paste
   starts and ends in the middle of its transitions, so texts on consecutive
   clips meet without overlapping. `--check` lists each clip's start and end.
 - **Text presets**: `hero`, `title`, `subtitle`, `lower-third`, `caption`,
-  `kicker`. **Animations**: `fade`, `pop`, `slide-up`, `slide-left`,
-  `typewriter`, `glitch`, `focus`, `zoom-out`, `none`. Override `position`,
-  `color`, `accent`, `size`, and the timeline's `font`.
+  `kicker`, `split` (kicker + hero in one item), `stat` (number + label),
+  `badge`. **Animations**: `fade`, `pop`, `slide-up`, `slide-left`,
+  `typewriter`, `glitch`, `focus`, `zoom-out`, `words`, `mask-reveal`,
+  `counter`, `none`, and an independent `exit` (`fade`, `slide-down`,
+  `slide-left`, `pop`, `blur`, `none`). Style each text with `font`,
+  `weight`, `case`, `letter_spacing`, `line_height`, `stroke`, `shadow`,
+  `highlight` (for `**words**`), `offset`, `position`, `color`, `accent`,
+  `size`. Load font files with the timeline's `fonts`. Texts at the top or
+  bottom move clear of the bars by themselves.
 - **Audio**: files or built-in `sfx` at any `at`, with `volume`, `fade_in`,
   `fade_out`, `loop`. `duck: true` lowers a layer (music) whenever any other
   sound plays.

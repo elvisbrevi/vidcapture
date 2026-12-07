@@ -12,9 +12,15 @@ use std::time::Duration;
 
 use crate::ffmpeg::{escape_filter_value, format_seconds};
 use crate::timeline::{
-    Animate, AssColor, AudioInput, AudioLayer, Backdrop, BarPosition, Clip, ClipInput, Ease,
-    EffectKind, Fit, Frame, Preset, Sfx, Text, Timeline, Titlebar, ZoomKey,
+    Animate, AssColor, AudioInput, AudioLayer, Backdrop, Bar, BarPosition, Clip, ClipInput, Ease,
+    EffectKind, Exit, Fit, Frame, Preset, Sfx, Text, TextShadow, Timeline, Titlebar, ZoomKey,
 };
+
+/// Where the caller copies the timeline's `fonts` for the ASS document at
+/// `ass`, so libass finds them by family name.
+pub fn fonts_dir(ass: &Path) -> std::path::PathBuf {
+    ass.with_extension("fonts")
+}
 
 /// Rendering quality: the final file, or a quick low-resolution check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -582,10 +588,19 @@ pub fn build_render_filter(
     // Text, then effects over everything, then the output format.
     let mut chain = Vec::new();
     if let Some(ass) = ass_path {
-        chain.push(format!(
+        let mut filter = format!(
             "ass=filename={}",
             escape_filter_value(&ass.to_string_lossy())
-        ));
+        );
+        if !t.fonts.is_empty() {
+            write!(
+                filter,
+                ":fontsdir={}",
+                escape_filter_value(&fonts_dir(ass).to_string_lossy())
+            )
+            .unwrap();
+        }
+        chain.push(filter);
     }
     for e in &t.effects {
         let (a0, a1) = (e.start.as_secs_f64(), (e.start + e.length).as_secs_f64());
@@ -882,6 +897,20 @@ fn style(preset: Preset) -> Style {
             spacing: 0.006,
             ..base
         },
+        // Sized by their lines' tags; the style sets the big line.
+        Preset::Split | Preset::Stat => Style {
+            size: 0.13,
+            shadow: 0.006,
+            ..base
+        },
+        Preset::Badge => Style {
+            size: 0.028,
+            boxed: true,
+            outline: 0.008,
+            shadow: 0.0,
+            spacing: 0.004,
+            ..base
+        },
     }
 }
 
@@ -950,7 +979,7 @@ pub fn build_ass(t: &Timeline) -> String {
     }
     doc.push_str("\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n");
     for text in &t.texts {
-        for (start, end, body) in text_events(text, w, h) {
+        for (start, end, layer, body) in text_events(text, t) {
             let name = crate::timeline::PRESETS
                 .iter()
                 .find(|(_, p)| *p == text.preset)
@@ -958,7 +987,8 @@ pub fn build_ass(t: &Timeline) -> String {
                 .0;
             writeln!(
                 doc,
-                "Dialogue: 1,{},{},{},,0,0,0,,{}",
+                "Dialogue: {},{},{},{},,0,0,0,,{}",
+                layer,
                 ass_time(start),
                 ass_time(end),
                 name,
@@ -970,15 +1000,188 @@ pub fn build_ass(t: &Timeline) -> String {
     doc
 }
 
-/// One text item as ASS events. Most are a single event; a typewriter is one
-/// event per revealed character, the rest of the text kept invisible so the
-/// line does not move as it grows.
-fn text_events(text: &Text, w: f64, h: f64) -> Vec<(Duration, Duration, String)> {
+/// Tags that size the two lines of a `split` or `stat` text, one per line.
+fn line_tags(preset: Preset, h: f64) -> Vec<String> {
+    let size = |p: Preset| style(p).size * h;
+    match preset {
+        Preset::Split => vec![
+            format!(
+                "\\fs{:.0}\\fsp{:.1}",
+                size(Preset::Kicker),
+                style(Preset::Kicker).spacing * h
+            ),
+            format!("\\fs{:.0}\\fsp0", size(Preset::Hero)),
+        ],
+        Preset::Stat => vec![
+            String::new(),
+            format!("\\fs{:.0}\\b0", size(Preset::Subtitle)),
+        ],
+        _ => vec![],
+    }
+}
+
+/// The text's characters, each marked when it sits between `**` (only
+/// with a highlight color: otherwise `**` is literal).
+fn segments(text: &str, highlight: bool) -> Vec<(char, bool)> {
+    if !highlight {
+        return text.chars().map(|c| (c, false)).collect();
+    }
+    text.split("**")
+        .enumerate()
+        .flat_map(|(i, part)| part.chars().map(move |c| (c, i % 2 == 1)))
+        .collect()
+}
+
+/// `chars[from..to]` as ASS text: highlighted runs in `hl`, the rest in
+/// `base`, and each line opened with its `line_tags`.
+fn render(
+    chars: &[(char, bool)],
+    from: usize,
+    to: usize,
+    base: &str,
+    hl: Option<&str>,
+    line_tags: &[String],
+) -> String {
+    let mut out = String::new();
+    let mut line = chars[..from].iter().filter(|c| c.0 == '\n').count();
+    let open = |out: &mut String, line: usize| {
+        if let Some(t) = line_tags.get(line).filter(|t| !t.is_empty()) {
+            write!(out, "{{{}}}", t).unwrap();
+        }
+    };
+    if from == 0 {
+        open(&mut out, 0);
+    }
+    // The color the previous part left on.
+    let mut lit = chars[..from]
+        .iter()
+        .rev()
+        .find(|c| c.0 != '\n')
+        .is_some_and(|c| c.1);
+    for &(c, on) in &chars[from..to] {
+        if c == '\n' {
+            out.push_str("\\N");
+            line += 1;
+            open(&mut out, line);
+            continue;
+        }
+        if let Some(hl) = hl
+            && on != lit
+        {
+            write!(out, "{{\\1c{}}}", if on { hl } else { base }).unwrap();
+            lit = on;
+        }
+        out.push_str(&escape_ass_text(&c.to_string()));
+    }
+    out
+}
+
+/// How far a top or bottom text moves to clear a bar on its edge while
+/// both are on screen.
+fn bar_shift(text: &Text, align: u8, margin: f64, bars: &[Bar], h: f64) -> f64 {
+    let (edge, sign) = match (align - 1) / 3 {
+        0 => (BarPosition::Bottom, -1.0),
+        2 => (BarPosition::Top, 1.0),
+        _ => return 0.0,
+    };
+    let end = text.start + text.length;
+    let Some(bar) = bars
+        .iter()
+        .filter(|b| b.position == edge && b.start < end && text.start < b.start + b.length)
+        .map(|b| b.height)
+        .max()
+    else {
+        return 0.0;
+    };
+    let need = bar as f64 + 0.02 * h;
+    if need <= margin {
+        0.0
+    } else {
+        sign * (need - margin)
+    }
+}
+
+/// One text item as ASS events `(start, end, layer, body)`. Most are a
+/// single event; a typewriter or counter is one event per step, an exit
+/// other than a fade is an event of its own, lines spaced by `line_height`
+/// are drawn one per event (libass has no line spacing) entering in turn,
+/// and a shadow is a
+/// blurred copy on the layer below.
+fn text_events(text: &Text, t: &Timeline) -> Vec<(Duration, Duration, u8, String)> {
+    let (w, h) = (t.width as f64, t.height as f64);
     let s = style(text.preset);
     let align = text.align.unwrap_or(s.align);
+    let size = text.size.map_or(s.size * h, f64::from);
+    let dx = text.offset.0 * w;
+    let dy = text.offset.1 * h + bar_shift(text, align, s.margin_y * h, &t.bars, h);
+    let chars = segments(&text.text, text.highlight.is_some());
+
+    let mut groups = vec![(chars.clone(), 0.0)];
+    if let Some(lh) = text.line_height {
+        let lines: Vec<Vec<(char, bool)>> =
+            chars.split(|c| c.0 == '\n').map(|l| l.to_vec()).collect();
+        let n = lines.len() as f64;
+        let step = lh * size;
+        groups = lines
+            .into_iter()
+            .enumerate()
+            .map(|(k, l)| {
+                let k = k as f64;
+                let y = match (align - 1) / 3 {
+                    0 => -(n - 1.0 - k) * step,
+                    1 => (k - (n - 1.0) / 2.0) * step,
+                    _ => k * step,
+                };
+                (l, y)
+            })
+            .collect();
+    }
+
+    // Spaced lines enter one after another and leave together.
+    let stagger = (text.length / 4 / groups.len() as u32).min(Duration::from_millis(150));
+    let mut out = Vec::new();
+    for (k, (chars, y)) in groups.into_iter().enumerate() {
+        let delay = stagger * k as u32;
+        let line = Text {
+            start: text.start + delay,
+            length: text.length - delay,
+            ..text.clone()
+        };
+        if let Some(sh) = &text.shadow {
+            let (sx, sy) = (dx + sh.offset.0, dy + y + sh.offset.1);
+            for (a, b, body) in line_events(&line, t, align, size, (sx, sy), Some(sh), &chars) {
+                out.push((a, b, 0, body));
+            }
+        }
+        for (a, b, body) in line_events(&line, t, align, size, (dx, dy + y), None, &chars) {
+            out.push((a, b, 1, body));
+        }
+    }
+    out
+}
+
+/// The events of `chars`, drawn at the anchor moved by `shift`, as the
+/// text itself or, with `shadow`, as its blurred shadow.
+fn line_events(
+    text: &Text,
+    t: &Timeline,
+    align: u8,
+    size: f64,
+    shift: (f64, f64),
+    shadow: Option<&TextShadow>,
+    chars: &[(char, bool)],
+) -> Vec<(Duration, Duration, String)> {
+    let (w, h) = (t.width as f64, t.height as f64);
+    let s = style(text.preset);
     let len_ms = text.length.as_millis() as u64;
     let fade_out = (len_ms / 4).min(200);
-    let base_color = text.color.unwrap_or(WHITE);
+    // An exit other than a fade plays as an event of its own at the end.
+    let exit_ms = match text.exit {
+        Exit::Fade | Exit::None => 0,
+        _ => (len_ms / 4).min(300),
+    };
+    let out = if text.exit == Exit::Fade { fade_out } else { 0 };
+    let base_color = shadow.map_or(text.color.unwrap_or(WHITE), |sh| sh.color);
 
     let mut tags = format!("\\an{}", align);
     if let Some(c) = text.color {
@@ -1003,78 +1206,264 @@ fn text_events(text: &Text, w: f64, h: f64) -> Vec<(Duration, Duration, String)>
     if let Some(size) = text.size {
         write!(tags, "\\fs{}", size).unwrap();
     }
+    if let Some(f) = &text.font {
+        write!(tags, "\\fn{}", f).unwrap();
+    }
+    match text.weight {
+        Some(400) => tags.push_str("\\b0"),
+        Some(700) => tags.push_str("\\b1"),
+        Some(n) => write!(tags, "\\b{}", n).unwrap(),
+        None => {}
+    }
+    if let Some(ls) = text.letter_spacing {
+        write!(tags, "\\fsp{:.1}", ls * size).unwrap();
+    }
+    if let Some((c, width)) = text.stroke {
+        write!(
+            tags,
+            "\\3c&H{:02X}{:02X}{:02X}&\\3a&H{:02X}&\\bord{:.1}",
+            c.b, c.g, c.r, c.alpha, width
+        )
+        .unwrap();
+    }
+    if let Some(sh) = shadow {
+        let c = sh.color;
+        write!(
+            tags,
+            "\\1c&H{:02X}{:02X}{:02X}&\\1a&H{:02X}&\\3a&HFF&\\4a&HFF&\\bord0\\shad0\\blur{:.1}",
+            c.b, c.g, c.r, c.alpha, sh.blur
+        )
+        .unwrap();
+    } else if text.shadow.is_some() {
+        // The blurred copy replaces the style's hard shadow.
+        tags.push_str("\\shad0");
+    }
 
-    // Where libass anchors the text for this alignment, for \move.
+    // Where libass anchors the text for this alignment, for \move and \pos.
     let ax = match align % 3 {
         1 => s.margin_x * w,
         2 => w / 2.0,
         _ => w - s.margin_x * w,
-    };
+    } + shift.0;
     let ay = match (align - 1) / 3 {
         0 => h - s.margin_y * h,
         1 => h / 2.0,
         _ => s.margin_y * h,
+    } + shift.1;
+    let pos = if shift != (0.0, 0.0) {
+        format!("\\pos({ax:.0},{ay:.0})")
+    } else {
+        String::new()
     };
     let base = format!(
         "&H{:02X}{:02X}{:02X}&",
         base_color.b, base_color.g, base_color.r
     );
+    let hl = match (text.highlight, shadow) {
+        (Some(c), None) => Some(format!("&H{:02X}{:02X}{:02X}&", c.b, c.g, c.r)),
+        _ => None,
+    };
+    let lines = line_tags(text.preset, h);
+    let draw = |chars: &[(char, bool)], from: usize, to: usize| {
+        render(chars, from, to, &base, hl.as_deref(), &lines)
+    };
 
     let anim = match text.animate {
         Animate::None => String::new(),
-        Animate::Fade => format!("\\fad(250,{fade_out})"),
+        Animate::Fade => format!("\\fad(250,{out})"),
         Animate::Pop => format!(
-            "\\fad(100,{fade_out})\\fscx50\\fscy50\\t(0,220,\\fscx108\\fscy108)\\t(220,320,\\fscx100\\fscy100)"
+            "\\fad(100,{out})\\fscx50\\fscy50\\t(0,220,\\fscx108\\fscy108)\\t(220,320,\\fscx100\\fscy100)"
         ),
         Animate::ZoomOut => {
-            format!("\\fad(150,{fade_out})\\fscx150\\fscy150\\t(0,450,0.5,\\fscx100\\fscy100)")
+            format!("\\fad(150,{out})\\fscx150\\fscy150\\t(0,450,0.5,\\fscx100\\fscy100)")
         }
-        Animate::Focus => format!("\\fad(150,{fade_out})\\blur18\\t(0,400,\\blur0)"),
+        Animate::Focus => format!("\\fad(150,{out})\\blur18\\t(0,400,\\blur0)"),
         Animate::Glitch => format!(
-            "\\fad(0,{fade_out})\\t(0,70,\\fax0.35\\1c&HFFFF00&\\fscx110)\\t(70,140,\\fax-0.25\\1c&H0000FF&\\fscx95)\\t(140,210,\\fax0\\1c{base}\\fscx100)"
+            "\\fad(0,{out})\\t(0,70,\\fax0.35\\1c&HFFFF00&\\fscx110)\\t(70,140,\\fax-0.25\\1c&H0000FF&\\fscx95)\\t(140,210,\\fax0\\1c{base}\\fscx100)"
         ),
         Animate::SlideUp => format!(
-            "\\fad(200,{fade_out})\\move({ax:.0},{:.0},{ax:.0},{ay:.0},0,350)",
+            "\\fad(200,{out})\\move({ax:.0},{:.0},{ax:.0},{ay:.0},0,350)",
             ay + 0.05 * h
         ),
         Animate::SlideLeft => format!(
-            "\\fad(200,{fade_out})\\move({:.0},{ay:.0},{ax:.0},{ay:.0},0,350)",
+            "\\fad(200,{out})\\move({:.0},{ay:.0},{ax:.0},{ay:.0},0,350)",
             ax + 0.08 * w
         ),
-        Animate::Typewriter => format!("\\fad(0,{fade_out})"),
+        Animate::MaskReveal => {
+            let block = (chars.iter().filter(|c| c.0 == '\n').count() + 1) as f64 * size * 1.25;
+            let top = match (align - 1) / 3 {
+                0 => ay - block,
+                1 => ay - block / 2.0,
+                _ => ay,
+            };
+            format!(
+                "\\fad(0,{out})\\move({ax:.0},{:.0},{ax:.0},{ay:.0},0,450)\\clip(0,{:.0},{w:.0},{:.0})",
+                ay + block,
+                top - 0.1 * size,
+                top + block + 0.1 * size
+            )
+        }
+        Animate::Typewriter | Animate::Words | Animate::Counter => format!("\\fad(0,{out})"),
+    };
+    let pos_for = |anim: &str| {
+        if anim.contains("\\move") {
+            ""
+        } else {
+            pos.as_str()
+        }
     };
 
-    let end = text.start + text.length;
-    if text.animate != Animate::Typewriter {
-        return vec![(
+    let end = text.start + text.length - Duration::from_millis(exit_ms);
+    let mut events: Vec<(Duration, Duration, String)> = match text.animate {
+        Animate::Typewriter => {
+            let step =
+                Duration::from_millis((len_ms * 6 / 10 / chars.len().max(1) as u64).clamp(1, 60));
+            (1..=chars.len())
+                .map(|n| {
+                    let from = text.start + step * (n as u32 - 1);
+                    let last = n == chars.len();
+                    let to = if last { end } else { from + step };
+                    // Only the last event fades out; earlier ones are replaced, not faded.
+                    let anim = if last { anim.as_str() } else { "" };
+                    let rest = if last {
+                        String::new()
+                    } else {
+                        format!("{{\\alpha&HFF&}}{}", draw(chars, n, chars.len()))
+                    };
+                    (
+                        from,
+                        to,
+                        format!("{{{}{}{}}}{}{}", tags, pos, anim, draw(chars, 0, n), rest),
+                    )
+                })
+                .collect()
+        }
+        Animate::Words => {
+            let starts: Vec<usize> = (0..chars.len())
+                .filter(|&i| {
+                    !chars[i].0.is_whitespace() && (i == 0 || chars[i - 1].0.is_whitespace())
+                })
+                .collect();
+            let shown_ms = len_ms - exit_ms;
+            let step = (shown_ms.saturating_sub(200) / starts.len().max(1) as u64).min(250);
+            // Hide everything, then bring back each alpha as it was set:
+            // fill, outline or box, and shadow.
+            let restore = match shadow {
+                Some(sh) => format!("\\1a&H{:02X}&", sh.color.alpha),
+                None => format!(
+                    "\\1a&H{:02X}&\\3a&H{:02X}&\\4a&H60&",
+                    text.color.map_or(0, |c| c.alpha),
+                    text.stroke
+                        .map(|st| st.0)
+                        .or(text.accent)
+                        .unwrap_or(s.accent)
+                        .alpha
+                ),
+            };
+            let mut body = draw(chars, 0, starts.first().copied().unwrap_or(0));
+            for (k, &from) in starts.iter().enumerate() {
+                let to = starts.get(k + 1).copied().unwrap_or(chars.len());
+                let t0 = k as u64 * step;
+                write!(
+                    body,
+                    "{{\\alpha&HFF&\\t({},{},{})}}{}",
+                    t0,
+                    t0 + 200,
+                    restore,
+                    draw(chars, from, to)
+                )
+                .unwrap();
+            }
+            vec![(
+                text.start,
+                end,
+                format!("{{{}{}{}}}{}", tags, pos, anim, body),
+            )]
+        }
+        Animate::Counter => {
+            let plain: String = chars.iter().map(|c| c.0).collect();
+            let (at, digits, value, decimals) =
+                crate::timeline::first_number(&plain).expect("validated: counters have a number");
+            let fps = t.fps as f64;
+            let frames = ((len_ms as f64 / 1000.0 * 0.6 * fps).round() as u32).max(1);
+            let frame = Duration::from_secs_f64(1.0 / fps);
+            (0..=frames)
+                .map(|f| {
+                    let p = f as f64 / frames as f64;
+                    let v = value * (1.0 - (1.0 - p).powi(3));
+                    let lit = chars[at].1;
+                    let number: Vec<(char, bool)> = format!("{:.*}", decimals, v)
+                        .chars()
+                        .map(|c| (c, lit))
+                        .collect();
+                    let shown: Vec<(char, bool)> = chars[..at]
+                        .iter()
+                        .chain(&number)
+                        .chain(&chars[at + digits..])
+                        .copied()
+                        .collect();
+                    let from = text.start + frame * f;
+                    let last = f == frames;
+                    let to = if last { end } else { from + frame };
+                    let anim = match (f, last) {
+                        (0, _) => "\\fad(150,0)".to_string(),
+                        (_, true) => anim.clone(),
+                        _ => String::new(),
+                    };
+                    (
+                        from,
+                        to,
+                        format!(
+                            "{{{}{}{}}}{}",
+                            tags,
+                            pos,
+                            anim,
+                            draw(&shown, 0, shown.len())
+                        ),
+                    )
+                })
+                .collect()
+        }
+        _ => vec![(
             text.start,
             end,
-            format!("{{{}{}}}{}", tags, anim, escape_ass_text(&text.text)),
-        )];
-    }
+            format!(
+                "{{{}{}{}}}{}",
+                tags,
+                pos_for(&anim),
+                anim,
+                draw(chars, 0, chars.len())
+            ),
+        )],
+    };
 
-    let chars: Vec<char> = text.text.chars().collect();
-    let step = Duration::from_millis((len_ms * 6 / 10 / chars.len().max(1) as u64).clamp(1, 60));
-    (1..=chars.len())
-        .map(|n| {
-            let shown: String = chars[..n].iter().collect();
-            let hidden: String = chars[n..].iter().collect();
-            let from = text.start + step * (n as u32 - 1);
-            let to = if n == chars.len() { end } else { from + step };
-            // Only the last event fades out; earlier ones are replaced, not faded.
-            let anim = if n == chars.len() { anim.as_str() } else { "" };
-            let rest = if hidden.is_empty() {
-                String::new()
-            } else {
-                format!("{{\\alpha&HFF&}}{}", escape_ass_text(&hidden))
-            };
-            (
-                from,
-                to,
-                format!("{{{}{}}}{}{}", tags, anim, escape_ass_text(&shown), rest),
-            )
-        })
-        .collect()
+    if exit_ms > 0 {
+        let d = exit_ms;
+        let exit = match text.exit {
+            Exit::SlideDown => format!(
+                "\\fad(0,{d})\\move({ax:.0},{ay:.0},{ax:.0},{:.0},0,{d})",
+                ay + 0.05 * h
+            ),
+            Exit::SlideLeft => format!(
+                "\\fad(0,{d})\\move({ax:.0},{ay:.0},{:.0},{ay:.0},0,{d})",
+                ax - 0.08 * w
+            ),
+            Exit::Pop => format!("\\fad(0,{d})\\t(0,{d},\\fscx60\\fscy60)"),
+            _ => format!("\\fad(0,{d})\\t(0,{d},\\blur18)"),
+        };
+        events.push((
+            end,
+            text.start + text.length,
+            format!(
+                "{{{}{}{}}}{}",
+                tags,
+                pos_for(&exit),
+                exit,
+                draw(chars, 0, chars.len())
+            ),
+        ));
+    }
+    events
 }
 
 #[cfg(test)]
@@ -1291,6 +1680,96 @@ mod tests {
         assert_eq!(events.len(), 3, "{}", doc);
         assert!(events[0].ends_with("H{\\alpha&HFF&}ey"), "{}", events[0]);
         assert!(events[2].ends_with("Hey"), "{}", events[2]);
+    }
+
+    fn dialogue(json: &str) -> Vec<String> {
+        build_ass(&timeline(json))
+            .lines()
+            .filter(|l| l.starts_with("Dialogue"))
+            .map(String::from)
+            .collect()
+    }
+
+    #[test]
+    fn highlighted_words_reveal_in_turn_over_a_blurred_shadow_and_exit_on_their_own() {
+        let e = dialogue(
+            r##"{"clips":[{"color":"#000000","length":3}],"text":[{"text":"Hi **you**","length":2,"animate":"words",
+                "highlight":"#ff0000","shadow":{"blur":8,"offset":[0,6]},"exit":"slide-down","font":"Inter","weight":"black"}]}"##,
+        );
+        assert_eq!(e.len(), 4, "{:?}", e);
+        // Shadow on layer 0, shifted, blurred, without the highlight color.
+        assert!(
+            e[0].starts_with("Dialogue: 0,0:00:00.00,0:00:01.70,"),
+            "{}",
+            e[0]
+        );
+        assert!(
+            e[0].contains("\\bord0\\shad0\\blur8.0\\pos(960,546)"),
+            "{}",
+            e[0]
+        );
+        assert!(!e[0].contains("&H0000FF&"), "{}", e[0]);
+        // The text: words revealed in turn, the highlight switched on and off.
+        assert!(e[2].contains("\\fnInter\\b900"), "{}", e[2]);
+        assert!(
+            e[2].ends_with("{\\alpha&HFF&\\t(0,200,\\1a&H00&\\3a&H00&\\4a&H60&)}Hi {\\alpha&HFF&\\t(250,450,\\1a&H00&\\3a&H00&\\4a&H60&)}{\\1c&H0000FF&}you"),
+            "{}",
+            e[2]
+        );
+        // Then the exit, 300ms long, sliding down.
+        assert!(
+            e[3].starts_with("Dialogue: 1,0:00:01.70,0:00:02.00,"),
+            "{}",
+            e[3]
+        );
+        assert!(e[3].contains("\\move(960,540,960,594,0,300)"), "{}", e[3]);
+    }
+
+    #[test]
+    fn texts_clear_a_bar_on_their_edge_and_split_sizes_its_two_lines() {
+        let e = dialogue(
+            r##"{"clips":[{"color":"#000000","length":3}],"bars":[{"position":"top","height":120,"color":"#000000"}],
+                "text":[{"text":"Top","position":"top","animate":"none"},{"text":"MEET\nKuroko","preset":"split","animate":"none"}]}"##,
+        );
+        // margin 0.08*1080 = 86 < 120 + 22: moved down to 142.
+        assert!(e[0].contains("\\an8\\pos(960,142)}Top"), "{}", e[0]);
+        assert!(
+            e[1].ends_with("{\\fs35\\fsp6.5}MEET\\N{\\fs140\\fsp0}Kuroko"),
+            "{}",
+            e[1]
+        );
+    }
+
+    #[test]
+    fn spaced_lines_enter_one_after_another_and_leave_together() {
+        let e = dialogue(
+            r##"{"clips":[{"color":"#000000","length":3}],"text":[{"text":"One\nTwo","length":2,"line_height":1.5,"animate":"none"}]}"##,
+        );
+        assert!(
+            e[0].starts_with("Dialogue: 1,0:00:00.00,0:00:02.00,"),
+            "{}",
+            e[0]
+        );
+        assert!(
+            e[1].starts_with("Dialogue: 1,0:00:00.15,0:00:02.00,"),
+            "{}",
+            e[1]
+        );
+    }
+
+    #[test]
+    fn a_counter_counts_up_to_the_number_frame_by_frame() {
+        let e = dialogue(
+            r##"{"clips":[{"color":"#000000","length":3}],"text":[{"text":"$98.5k","length":1,"animate":"counter"}]}"##,
+        );
+        // 60% of 1s at 30fps: 18 steps after the first.
+        assert_eq!(e.len(), 19, "{:?}", e);
+        assert!(e[0].ends_with("$0.0k"), "{}", e[0]);
+        assert!(
+            e[18].ends_with("$98.5k") && e[18].contains("\\fad(0,200)"),
+            "{}",
+            e[18]
+        );
     }
 
     #[test]

@@ -27,6 +27,8 @@ pub struct TimelineSpec {
     pub background: Option<BackgroundSpec>,
     pub frame: Option<FrameSpec>,
     pub font: Option<String>,
+    #[serde(default)]
+    pub fonts: Vec<PathBuf>,
     pub clips: Vec<ClipSpec>,
     #[serde(default)]
     pub text: Vec<TextSpec>,
@@ -145,6 +147,31 @@ pub struct TextSpec {
     pub color: Option<String>,
     pub accent: Option<String>,
     pub size: Option<u32>,
+    pub font: Option<String>,
+    pub weight: Option<String>,
+    pub case: Option<String>,
+    pub letter_spacing: Option<f64>,
+    pub line_height: Option<f64>,
+    pub stroke: Option<StrokeSpec>,
+    pub shadow: Option<TextShadowSpec>,
+    pub highlight: Option<String>,
+    pub offset: Option<[f64; 2]>,
+    pub exit: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StrokeSpec {
+    pub color: Option<String>,
+    pub width: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextShadowSpec {
+    pub color: Option<String>,
+    pub blur: Option<f64>,
+    pub offset: Option<[f64; 2]>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -201,6 +228,8 @@ pub struct Timeline {
     /// `background`.
     pub backdrop: Option<Backdrop>,
     pub font: String,
+    /// Font files for the text, loaded besides the installed fonts.
+    pub fonts: Vec<PathBuf>,
     pub clips: Vec<Clip>,
     pub texts: Vec<Text>,
     pub bars: Vec<Bar>,
@@ -359,6 +388,39 @@ pub struct Text {
     pub color: Option<AssColor>,
     pub accent: Option<AssColor>,
     pub size: Option<u32>,
+    pub font: Option<String>,
+    /// CSS-style weight: 400 regular, 700 bold, 900 black.
+    pub weight: Option<u16>,
+    /// Extra space between letters, as a fraction of the font size.
+    pub letter_spacing: Option<f64>,
+    /// Distance between lines, as a multiple of the font size.
+    pub line_height: Option<f64>,
+    /// Outline color and width in pixels.
+    pub stroke: Option<(AssColor, f64)>,
+    pub shadow: Option<TextShadow>,
+    /// Color of the words written between `**`.
+    pub highlight: Option<AssColor>,
+    /// Shift from the anchor, as fractions of the frame.
+    pub offset: (f64, f64),
+    pub exit: Exit,
+}
+
+/// A soft shadow drawn as a blurred copy of the text, under it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextShadow {
+    pub color: AssColor,
+    pub blur: f64,
+    pub offset: (f64, f64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exit {
+    Fade,
+    None,
+    SlideDown,
+    SlideLeft,
+    Pop,
+    Blur,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -369,16 +431,22 @@ pub enum Preset {
     LowerThird,
     Caption,
     Kicker,
+    /// Two lines in one item: a kicker-sized line over a hero-sized one.
+    Split,
+    /// Two lines: a big number over a small label.
+    Stat,
+    /// A small boxed tag above a centered title, such as "NEW".
+    Badge,
 }
 
 impl Preset {
     /// Where the preset sits by default, as an ASS alignment (numpad layout).
     pub fn align(self) -> u8 {
         match self {
-            Preset::Hero | Preset::Title => 5,
+            Preset::Hero | Preset::Title | Preset::Split | Preset::Stat => 5,
             Preset::Subtitle | Preset::Caption => 2,
             Preset::LowerThird => 1,
-            Preset::Kicker => 8,
+            Preset::Kicker | Preset::Badge => 8,
         }
     }
 
@@ -388,6 +456,7 @@ impl Preset {
             Preset::Subtitle => 0.3,
             Preset::LowerThird => 0.12,
             Preset::Caption => 0.07,
+            Preset::Badge => 0.33,
             _ => 0.08,
         }
     }
@@ -404,6 +473,12 @@ pub enum Animate {
     Glitch,
     Focus,
     ZoomOut,
+    /// One word after another.
+    Words,
+    /// Rises from behind a line just under it.
+    MaskReveal,
+    /// The first number in the text counts up from 0.
+    Counter,
 }
 
 /// A color in ASS's byte order: blue, green, red, plus alpha where 0 is
@@ -508,6 +583,9 @@ pub const PRESETS: &[(&str, Preset)] = &[
     ("lower-third", Preset::LowerThird),
     ("caption", Preset::Caption),
     ("kicker", Preset::Kicker),
+    ("split", Preset::Split),
+    ("stat", Preset::Stat),
+    ("badge", Preset::Badge),
 ];
 
 pub const ANIMATIONS: &[(&str, Animate)] = &[
@@ -520,7 +598,23 @@ pub const ANIMATIONS: &[(&str, Animate)] = &[
     ("glitch", Animate::Glitch),
     ("focus", Animate::Focus),
     ("zoom-out", Animate::ZoomOut),
+    ("scale-down", Animate::ZoomOut),
+    ("blur-in", Animate::Focus),
+    ("words", Animate::Words),
+    ("mask-reveal", Animate::MaskReveal),
+    ("counter", Animate::Counter),
 ];
+
+pub const EXITS: &[(&str, Exit)] = &[
+    ("fade", Exit::Fade),
+    ("none", Exit::None),
+    ("slide-down", Exit::SlideDown),
+    ("slide-left", Exit::SlideLeft),
+    ("pop", Exit::Pop),
+    ("blur", Exit::Blur),
+];
+
+pub const WEIGHTS: &[(&str, u16)] = &[("regular", 400), ("bold", 700), ("black", 900)];
 
 pub const POSITIONS: &[(&str, u8)] = &[
     ("bottom-left", 1),
@@ -804,6 +898,34 @@ pub fn resolve(
         }
     }
 
+    let mut fonts = Vec::new();
+    for (i, f) in spec.fonts.into_iter().enumerate() {
+        let file = base_dir.join(f);
+        let ext = file
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if !file.is_file() || !["ttf", "otf", "ttc"].contains(&ext.as_str()) {
+            issues.push(Issue::new(
+                "invalid_font_file",
+                format!("fonts[{}]", i),
+                format!("Not a font file: {}", file.display()),
+                "List .ttf, .otf or .ttc files, relative to the timeline's folder; refer to them by family name in `font`.",
+            ));
+        } else if fonts
+            .iter()
+            .any(|f: &PathBuf| f.file_name() == file.file_name())
+        {
+            issues.push(Issue::new(
+                "invalid_font_file",
+                format!("fonts[{}]", i),
+                format!("Another font file has the name {}.", file.display()),
+                "Rename one: the fonts are loaded from one folder.",
+            ));
+        } else {
+            fonts.push(file);
+        }
+    }
     let font = spec.font;
     if let Some(f) = &font
         && (f.trim().is_empty() || f.contains(','))
@@ -827,6 +949,7 @@ pub fn resolve(
             background: String::new(),
             backdrop: None,
             font: String::new(),
+            fonts: vec![],
             clips: clips.clone(),
             texts: vec![],
             bars: vec![],
@@ -945,6 +1068,7 @@ pub fn resolve(
         background,
         backdrop,
         font: font.unwrap_or_else(|| DEFAULT_FONT.to_string()),
+        fonts,
         clips,
         texts,
         bars,
@@ -1603,12 +1727,168 @@ fn resolve_text(t: TextSpec, path: &str, clock: &Clock, issues: &mut Vec<Issue>)
             "Font size in pixels of the output, e.g. 96.",
         ));
     }
+    let bad = |issues: &mut Vec<Issue>, ok: bool, field: &str, message: String, hint: &str| {
+        if !ok {
+            issues.push(Issue::new(
+                "invalid_text_style",
+                format!("{}.{}", path, field),
+                message,
+                hint,
+            ));
+        }
+    };
+    if let Some(f) = &t.font {
+        bad(
+            issues,
+            !f.trim().is_empty() && !f.contains([',', '{', '}', '\\']),
+            "font",
+            format!("Invalid font '{}'.", f),
+            "One font family name, e.g. \"Inter\"; load a font file with the timeline's `fonts`.",
+        );
+    }
+    let ls = t.letter_spacing;
+    bad(
+        issues,
+        ls.is_none_or(|v| (-0.2..=1.0).contains(&v)),
+        "letter_spacing",
+        format!("letter_spacing {} is out of range.", ls.unwrap_or(0.0)),
+        "A fraction of the font size, -0.2 to 1; 0.1 spreads letters a little.",
+    );
+    let lh = t.line_height;
+    bad(
+        issues,
+        lh.is_none_or(|v| (0.5..=3.0).contains(&v)),
+        "line_height",
+        format!("line_height {} is out of range.", lh.unwrap_or(0.0)),
+        "A multiple of the font size, 0.5 to 3; about 1.2 is normal.",
+    );
+    let lines = t.text.lines().count();
+    if let Some(p) = preset.filter(|p| matches!(p, Preset::Split | Preset::Stat)) {
+        bad(
+            issues,
+            lines == 2,
+            "text",
+            format!("A {:?} text has two lines; this one has {}.", p, lines).to_lowercase(),
+            "Put a line break between them: \"MEET\\nKuroko\".",
+        );
+        bad(
+            issues,
+            lh.is_none() && t.size.is_none() && ls.is_none(),
+            "preset",
+            "line_height, size and letter_spacing do not apply to split and stat texts.".into(),
+            "Remove them; each line takes its preset's size.",
+        );
+    }
+    bad(
+        issues,
+        lh.is_none() || animate != Some(Animate::Counter),
+        "line_height",
+        "A counter cannot use line_height.".into(),
+        "Remove line_height.",
+    );
+    let offset = t.offset.unwrap_or([0.0, 0.0]);
+    bad(
+        issues,
+        offset.iter().all(|v| (-1.0..=1.0).contains(v)),
+        "offset",
+        "offset is out of range.".into(),
+        "[x, y] as fractions of the frame, each -1 to 1; [0, 0.05] moves the text down 5%.",
+    );
+    let stroke = t.stroke.and_then(|st| {
+        let width = st.width.unwrap_or(3.0);
+        bad(
+            issues,
+            (0.0..=40.0).contains(&width),
+            "stroke.width",
+            format!("Stroke width {} is out of range.", width),
+            "Pixels, 0 to 40.",
+        );
+        let color = ass_color(
+            st.color.as_deref().unwrap_or("#000000"),
+            &format!("{}.stroke.color", path),
+            issues,
+        )?;
+        Some((color, width))
+    });
+    if stroke.is_some() && preset.is_some_and(style_is_boxed) {
+        issues.push(Issue::new(
+            "invalid_text_style",
+            format!("{}.stroke", path),
+            "This preset draws a box with the outline; a stroke would recolor the box.",
+            "Use `accent` for the box color, or a preset without a box.",
+        ));
+    }
+    let shadow = t.shadow.and_then(|sh| {
+        let blur = sh.blur.unwrap_or(8.0);
+        let offset = sh.offset.unwrap_or([0.0, 6.0]);
+        if !(0.0..=60.0).contains(&blur) || offset.iter().any(|v| v.abs() > 200.0) {
+            issues.push(Issue::new(
+                "invalid_text_style",
+                format!("{}.shadow", path),
+                "Shadow blur or offset is out of range.",
+                "blur 0 to 60 pixels, offset [x, y] each -200 to 200 pixels.",
+            ));
+        }
+        let color = ass_color(
+            sh.color.as_deref().unwrap_or("#000000@0.6"),
+            &format!("{}.shadow.color", path),
+            issues,
+        )?;
+        Some(TextShadow {
+            color,
+            blur,
+            offset: (offset[0], offset[1]),
+        })
+    });
+    let highlight = t
+        .highlight
+        .as_deref()
+        .and_then(|c| ass_color(c, &format!("{}.highlight", path), issues));
+    let weight = t.weight.as_deref().and_then(|v| {
+        lookup(
+            WEIGHTS,
+            v,
+            &format!("{}.weight", path),
+            "invalid_weight",
+            "weight",
+            issues,
+        )
+    });
+    let exit = lookup(
+        EXITS,
+        t.exit.as_deref().unwrap_or("fade"),
+        &format!("{}.exit", path),
+        "invalid_exit",
+        "exit",
+        issues,
+    );
+    let upper = match t.case.as_deref() {
+        None => false,
+        Some("upper") => true,
+        Some(other) => {
+            issues.push(Issue::new(
+                "invalid_text_style",
+                format!("{}.case", path),
+                format!("Unknown case '{}'.", other),
+                "Use upper.",
+            ));
+            false
+        }
+    };
+    if animate == Some(Animate::Counter) && first_number(&t.text).is_none() {
+        issues.push(Issue::new(
+            "counter_needs_number",
+            format!("{}.text", path),
+            "A counter counts up to the first number in the text; this text has none.",
+            "Write the number to reach, e.g. \"4 h\" or \"98%\".",
+        ));
+    }
     if issues.len() > before {
         return None;
     }
     let (start, length) = w?;
     Some(Text {
-        text: t.text,
+        text: if upper { t.text.to_uppercase() } else { t.text },
         start,
         length,
         preset: preset?,
@@ -1617,7 +1897,38 @@ fn resolve_text(t: TextSpec, path: &str, clock: &Clock, issues: &mut Vec<Issue>)
         color,
         accent,
         size: t.size,
+        font: t.font,
+        weight,
+        letter_spacing: ls,
+        line_height: lh,
+        stroke,
+        shadow,
+        highlight,
+        offset: (offset[0], offset[1]),
+        exit: exit?,
     })
+}
+
+/// Presets that draw a box behind the text with the outline color.
+fn style_is_boxed(p: Preset) -> bool {
+    matches!(p, Preset::LowerThird | Preset::Caption | Preset::Badge)
+}
+
+/// The first number in `text`: where it starts, its length in characters,
+/// its value, and how many decimals it is written with.
+pub fn first_number(text: &str) -> Option<(usize, usize, f64, usize)> {
+    let chars: Vec<char> = text.chars().collect();
+    let start = chars.iter().position(|c| c.is_ascii_digit())?;
+    let mut end = start;
+    while end < chars.len()
+        && (chars[end].is_ascii_digit()
+            || (chars[end] == '.' && chars.get(end + 1).is_some_and(|c| c.is_ascii_digit())))
+    {
+        end += 1;
+    }
+    let digits: String = chars[start..end].iter().collect();
+    let decimals = digits.split_once('.').map_or(0, |(_, d)| d.len());
+    Some((start, end - start, digits.parse().ok()?, decimals))
 }
 
 fn resolve_audio(
@@ -2161,6 +2472,42 @@ mod tests {
     }
 
     #[test]
+    fn text_styles_are_validated_and_case_applies_before_rendering() {
+        let t = resolve_str(
+            r##"{"clips": [{"color": "#000000", "length": 3}],
+                 "text": [{"text": "meet **x**", "case": "upper", "weight": "black", "highlight": "#ff0000"}]}"##,
+        )
+        .unwrap();
+        assert_eq!(
+            (t.texts[0].text.as_str(), t.texts[0].weight),
+            ("MEET **X**", Some(900))
+        );
+        assert_eq!(
+            codes(
+                r##"{"clips": [{"color": "#000000", "length": 3}], "fonts": ["nope.ttf"],
+                     "text": [{"text": "a", "font": "A,B", "weight": "heavy", "case": "title", "letter_spacing": 2,
+                               "offset": [0, 3], "exit": "spin", "stroke": {"width": 50}},
+                              {"text": "one line", "preset": "split"},
+                              {"text": "x", "preset": "caption", "stroke": {}},
+                              {"text": "none", "animate": "counter"}]}"##
+            ),
+            [
+                "invalid_font_file",
+                "invalid_text_style",
+                "invalid_text_style",
+                "invalid_text_style",
+                "invalid_text_style",
+                "invalid_weight",
+                "invalid_exit",
+                "invalid_text_style",
+                "invalid_text_style",
+                "invalid_text_style",
+                "counter_needs_number"
+            ]
+        );
+    }
+
+    #[test]
     fn windows_default_to_the_end_of_the_video_and_are_clamped_to_it() {
         let t = resolve_str(
             r##"{"clips":[{"color":"#000000","length":"4s"}],
@@ -2447,6 +2794,7 @@ mod tests {
             "background",
             "frame",
             "font",
+            "fonts",
             "clips",
             "text",
             "bars",

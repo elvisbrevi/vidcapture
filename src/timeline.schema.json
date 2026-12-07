@@ -56,7 +56,8 @@
       ]
     },
     "frame": { "$ref": "#/$defs/frame", "description": "Shows every video and image clip in a window with rounded corners and a shadow, over `background`. Color clips are never framed. A clip's own `frame` overrides it." },
-    "font": { "type": "string", "description": "Font family for all text, as installed on the system. Default Arial." },
+    "font": { "type": "string", "description": "Font family for all text, as installed on the system or loaded from `fonts`. Default Arial." },
+    "fonts": { "type": "array", "items": { "type": "string" }, "description": "Font files (.ttf, .otf, .ttc) to load besides the installed fonts, relative to the timeline, e.g. [\"assets/Inter-Black.ttf\"]. Refer to them by family name in `font`. Needs an ffmpeg whose ass filter has fontsdir." },
     "clips": {
       "type": "array",
       "minItems": 1,
@@ -121,12 +122,22 @@
           "from": { "$ref": "#/$defs/clockTime", "description": "Default 0." },
           "to": { "$ref": "#/$defs/clockTime", "description": "Use this or length. Default: end of the video." },
           "length": { "$ref": "#/$defs/time" },
-          "preset": { "enum": ["hero", "title", "subtitle", "lower-third", "caption", "kicker"], "description": "hero: huge, centered. title (default): large, centered. subtitle: medium, under the center. lower-third: bold on an accent box, bottom left. caption: on a dark box, bottom center. kicker: small, spaced, top center." },
-          "animate": { "enum": ["none", "fade", "pop", "slide-up", "slide-left", "typewriter", "glitch", "focus", "zoom-out"], "description": "Entrance animation; all but none also fade out. Default fade." },
+          "preset": { "enum": ["hero", "title", "subtitle", "lower-third", "caption", "kicker", "split", "stat", "badge"], "description": "hero: huge, centered. title (default): large, centered. subtitle: medium, under the center. lower-third: bold on an accent box, bottom left. caption: on a dark box, bottom center. kicker: small, spaced, top center. split: two lines, a kicker over a hero (\"MEET\\nKuroko\"). stat: two lines, a big number over a small label (\"4 h\\nsaved every week\"). badge: a small tag on an accent box above a centered title (\"NEW\")." },
+          "animate": { "enum": ["none", "fade", "pop", "slide-up", "slide-left", "typewriter", "glitch", "focus", "blur-in", "zoom-out", "scale-down", "words", "mask-reveal", "counter"], "description": "Entrance animation. blur-in is focus and scale-down is zoom-out. words: one word after another. mask-reveal: rises from behind a line. counter: the first number counts up from 0. Default fade." },
+          "exit": { "enum": ["fade", "none", "slide-down", "slide-left", "pop", "blur"], "description": "How the text leaves, independent of its entrance. Default fade." },
           "position": { "enum": ["top-left", "top", "top-right", "left", "center", "right", "bottom-left", "bottom", "bottom-right"], "description": "Overrides the preset's placement." },
           "color": { "type": "string", "description": "Text color: #RRGGBB[@alpha], white or black. Default white." },
           "accent": { "type": "string", "description": "Box color for lower-third and caption, outline color otherwise." },
-          "size": { "type": "integer", "minimum": 1, "description": "Font size in output pixels, overriding the preset." }
+          "size": { "type": "integer", "minimum": 1, "description": "Font size in output pixels, overriding the preset." },
+          "font": { "type": "string", "description": "Font family for this text, overriding the timeline's." },
+          "weight": { "enum": ["regular", "bold", "black"], "description": "Overrides the preset's weight; black needs a font that has it." },
+          "case": { "const": "upper", "description": "Write the text in capitals." },
+          "letter_spacing": { "type": "number", "minimum": -0.2, "maximum": 1, "description": "Extra space between letters, as a fraction of the font size; 0.1 spreads them a little." },
+          "line_height": { "type": "number", "minimum": 0.5, "maximum": 3, "description": "Distance between lines, as a multiple of the font size (about 1.2 is normal). Not for split, stat or counter. With it, lines enter one after another." },
+          "stroke": { "type": "object", "additionalProperties": false, "properties": { "color": { "type": "string", "description": "Default #000000." }, "width": { "type": "number", "minimum": 0, "maximum": 40, "description": "Pixels. Default 3." } }, "description": "An outline around the letters. Not for presets with a box (lower-third, caption, badge)." },
+          "shadow": { "type": "object", "additionalProperties": false, "properties": { "color": { "type": "string", "description": "Default #000000@0.6." }, "blur": { "type": "number", "minimum": 0, "maximum": 60, "description": "Pixels. Default 8." }, "offset": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "[x, y] pixels. Default [0, 6]." } }, "description": "A soft shadow under the text." },
+          "highlight": { "type": "string", "description": "Color for the words written between ** in `text`: \"Answers in Teams **as you**\". Without it, ** is shown as is." },
+          "offset": { "type": "array", "items": { "type": "number", "minimum": -1, "maximum": 1 }, "minItems": 2, "maxItems": 2, "description": "[x, y] shift from the position, as fractions of the frame. A text at the top or bottom also moves clear of a bar on that edge by itself." }
         }
       }
     },

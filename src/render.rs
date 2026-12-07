@@ -73,16 +73,26 @@ pub fn run(args: RenderArgs) -> anyhow::Result<Option<PathBuf>> {
         output::resolve_render_output_path(&path, args.output.as_deref(), args.preview)?;
 
     let ass_path = (!timeline.texts.is_empty()).then(|| temp_path("ass"));
-    if let Some(ass) = &ass_path {
-        std::fs::write(ass, compose::build_ass(&timeline))?;
-    }
-    let result = run_ffmpeg(
-        compose::build_render_command(&timeline, ass_path.as_deref(), &output_path, quality),
-        &output_path,
-        args.verbose,
-    );
+    let result = (|| {
+        if let Some(ass) = &ass_path {
+            std::fs::write(ass, compose::build_ass(&timeline))?;
+            if !timeline.fonts.is_empty() {
+                let dir = compose::fonts_dir(ass);
+                std::fs::create_dir_all(&dir)?;
+                for font in &timeline.fonts {
+                    std::fs::copy(font, dir.join(font.file_name().expect("a font is a file")))?;
+                }
+            }
+        }
+        run_ffmpeg(
+            compose::build_render_command(&timeline, ass_path.as_deref(), &output_path, quality),
+            &output_path,
+            args.verbose,
+        )
+    })();
     if let Some(ass) = &ass_path {
         let _ = std::fs::remove_file(ass);
+        let _ = std::fs::remove_dir_all(compose::fonts_dir(ass));
     }
     result?;
 
@@ -262,6 +272,12 @@ fn run_ffmpeg(cmd: std::process::Command, output_path: &Path, verbose: bool) -> 
         anyhow::bail!(
             "{}",
             platform.missing_filter_message("ass", "libass", "timeline texts")
+        );
+    }
+    if stderr.contains("Option 'fontsdir' not found") {
+        anyhow::bail!(
+            "This ffmpeg's ass filter cannot load font files (`fonts`). Update ffmpeg: {}, or install the fonts and drop `fonts`.",
+            platform.ffmpeg_install_command()
         );
     }
     if stderr.contains("No such filter: 'gradients'") {

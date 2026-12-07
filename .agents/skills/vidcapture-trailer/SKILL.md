@@ -68,8 +68,8 @@ look at a preview, and render.
    finished output, the before/after), with a `hero` or `title` naming what
    it is, starting at 0s. The first frame is the thumbnail in X's feed:
    never open on an empty card. `hit` on the first cut.
-2. A short name beat: `kicker` with `typewriter` ("INTRODUCING"), then a
-   `hero` with `pop` on the name; `riser` under it, `hit` (or `boom`) on the
+2. A short name beat: a `split` text ("INTRODUCING\nName", `mask-reveal`),
+   or a `kicker` with `typewriter` then a `hero` with `pop` on the name; `riser` under it, `hit` (or `boom`) on the
    exact frame the hero appears. A `glitch` (0.2s) plus a `whoosh` into the
    first demo clip, joined with `fadeblack` or `zoomin`.
 3. 3–4 demo clips of 2–3s each, each showing one result, not the work
@@ -108,6 +108,21 @@ on key clicks; quieter music (`volume` 0.4, `duck: true`).
 **Vertical teaser** (`"size": "1080x1920"`), 10–15s: `fit: "cover"` on
 landscape footage, or keep `contain` with a brand `background`; big `hero`
 text with `position: "top"` or `"bottom"`; fast cuts (1.5–2.5s).
+
+## Typography
+
+- Ship the brand's font with the timeline: `"fonts": ["assets/Inter-Black.ttf"]`
+  and `"font": "Inter"`; an installed font that is missing falls back silently.
+- One name beat in one item: `"preset": "split"`, `"text": "MEET\nKuroko"`,
+  instead of a kicker and a hero timed by hand. A number beat:
+  `"preset": "stat"`, `"text": "4 h\nsaved every week"`, `"animate": "counter"`.
+  A "NEW" tag: `"preset": "badge"` above a centered `title`.
+- Mark the key words: `"text": "Answers in Teams **as you**"` with
+  `"highlight": "#e8432e"`.
+- Vary entrances and exits: `words` for a sentence, `mask-reveal` for a name,
+  `exit: "slide-down"` or `"blur"` so not everything fades out.
+- Over busy footage give white text a `shadow` (`{ "blur": 12, "offset":
+  [0, 8] }`) or a `stroke` rather than a box.
 
 ## Taste rules
 
