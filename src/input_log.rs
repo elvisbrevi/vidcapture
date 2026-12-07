@@ -5,9 +5,10 @@
 //! The log is polled, not hooked: the pointer position and button state
 //! (and, for keys, only *when* one went down, never which) are read about 60
 //! times a second. On X11 that is libX11, opened at run time so nothing new is
-//! needed to build; on macOS it is CoreGraphics. Times count from ffmpeg's
-//! start; `input_offset` on a clip corrects the small delay before its first
-//! frame.
+//! needed to build; on macOS it is CoreGraphics. Times count from the
+//! recording's first frame: the delay before it is measured when the
+//! recording ends (see [`Recorder::finish`]); `input_offset` on a clip fixes
+//! what is left.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,7 +23,6 @@ const POLL: Duration = Duration::from_millis(16);
 /// What a log holds. Positions are in `screen` units, pixels on X11 and
 /// points on macOS; `render` turns them into fractions of the screen.
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct InputLog {
     pub version: u32,
     /// Width and height of the recorded screen, in the units of the positions.
@@ -49,9 +49,13 @@ pub fn sidecar_path(video: &Path) -> PathBuf {
     video.with_extension("input.json")
 }
 
+/// Key presses this close to the end are the key that stopped the recording.
+const STOP_KEY: f64 = 0.5;
+
 /// A log being recorded on its own thread.
 pub struct Recorder {
     stop: Arc<AtomicBool>,
+    started: Instant,
     thread: JoinHandle<InputLog>,
 }
 
@@ -61,8 +65,8 @@ impl Recorder {
         let mut probe = platform::Probe::open()?;
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
+        let started = Instant::now();
         let thread = std::thread::spawn(move || {
-            let started = Instant::now();
             let mut log = InputLog {
                 version: 1,
                 screen: probe.screen(),
@@ -87,19 +91,53 @@ impl Recorder {
             }
             log
         });
-        Ok(Self { stop, thread })
+        Ok(Self {
+            stop,
+            started,
+            thread,
+        })
     }
 
-    /// Stop logging and write the log beside `video`.
+    /// Stop logging once ffmpeg has exited, and write the log beside `video`.
+    ///
+    /// The video ends when ffmpeg stops, but starts only once its devices
+    /// open, after the log began: the log's span minus the video's length is
+    /// that delay, and is taken off every time.
     pub fn finish(self, video: &Path) -> anyhow::Result<PathBuf> {
+        let span = self.started.elapsed().as_secs_f64();
         self.stop.store(true, Ordering::Relaxed);
-        let log = self
+        let mut log = self
             .thread
             .join()
             .map_err(|_| anyhow::anyhow!("the input log stopped unexpectedly"))?;
+        let length = crate::ffmpeg::probe_media(video)
+            .ok()
+            .and_then(|info| info.duration)
+            .map_or(span, |d| d.as_secs_f64());
+        align(&mut log, (span - length).max(0.0), span);
         let path = sidecar_path(video);
         std::fs::write(&path, serde_json::to_string(&log)?)?;
         Ok(path)
+    }
+}
+
+/// Move the log's zero to the video's first frame, `delay` seconds after it
+/// began, and drop the key presses at the very end of its `span`.
+fn align(log: &mut InputLog, delay: f64, span: f64) {
+    let shift = |t: f64| ((t - delay) * 1000.0).round() / 1000.0;
+    // The pointer's last place before the first frame is where it starts.
+    let before = log.moves.iter().rposition(|m| m[0] <= delay).unwrap_or(0);
+    log.moves.drain(..before);
+    for m in &mut log.moves {
+        m[0] = shift(m[0]).max(0.0);
+    }
+    log.clicks.retain(|c| c[0] >= delay);
+    for c in &mut log.clicks {
+        c[0] = shift(c[0]);
+    }
+    log.keys.retain(|&t| t >= delay && t < span - STOP_KEY);
+    for t in &mut log.keys {
+        *t = shift(*t);
     }
 }
 
@@ -124,6 +162,7 @@ mod platform {
     ) -> c_int;
     type QueryKeymap = unsafe extern "C" fn(*mut Display, *mut c_char) -> c_int;
     type DisplaySize = unsafe extern "C" fn(*mut Display, c_int) -> c_int;
+    type DefaultScreen = unsafe extern "C" fn(*mut Display) -> c_int;
 
     /// Buttons 1 to 3 (left, middle, right) in XQueryPointer's mask.
     const BUTTONS: c_uint = 0b111 << 8;
@@ -135,6 +174,8 @@ mod platform {
         query_keymap: QueryKeymap,
         width: DisplaySize,
         height: DisplaySize,
+        /// The screen `DISPLAY` names, the one x11grab records.
+        screen: c_int,
         keys: [u8; 32],
     }
 
@@ -158,6 +199,7 @@ mod platform {
             );
             let open: OpenDisplay = symbol(lib, c"XOpenDisplay")?;
             let root: RootWindow = symbol(lib, c"XDefaultRootWindow")?;
+            let default_screen: DefaultScreen = symbol(lib, c"XDefaultScreen")?;
             let display = unsafe { open(std::ptr::null()) };
             anyhow::ensure!(!display.is_null(), unsupported);
             Ok(Self {
@@ -167,6 +209,7 @@ mod platform {
                 query_keymap: symbol(lib, c"XQueryKeymap")?,
                 width: symbol(lib, c"XDisplayWidth")?,
                 height: symbol(lib, c"XDisplayHeight")?,
+                screen: unsafe { default_screen(display) },
                 keys: [0; 32],
             })
         }
@@ -174,8 +217,8 @@ mod platform {
         pub fn screen(&self) -> [f64; 2] {
             unsafe {
                 [
-                    (self.width)(self.display, 0) as f64,
-                    (self.height)(self.display, 0) as f64,
+                    (self.width)(self.display, self.screen) as f64,
+                    (self.height)(self.display, self.screen) as f64,
                 ]
             }
         }
@@ -237,6 +280,9 @@ mod platform {
     /// The state of the hardware, as every app sees it.
     const HID_STATE: i32 = 1;
     const KEY_DOWN: u32 = 10;
+    /// A held key repeats faster than this (30 ms by default); people type
+    /// slower. Repeats are not presses, as on X11.
+    const REPEAT: f64 = 0.09;
 
     #[link(name = "ApplicationServices", kind = "framework")]
     unsafe extern "C" {
@@ -280,7 +326,7 @@ mod platform {
             // The time since the last key press only falls when a new one
             // happens; it says nothing about which key.
             let since = unsafe { CGEventSourceSecondsSinceLastEventType(HID_STATE, KEY_DOWN) };
-            let key_presses = usize::from(since < self.since_key);
+            let key_presses = usize::from(since < self.since_key && self.since_key >= REPEAT);
             self.since_key = since;
             Some(Sample {
                 x: at.x,
@@ -314,6 +360,23 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The video starts 0.4s into the log: times move back by that, the
+    /// pointer keeps its last place before, and the stop key is dropped.
+    #[test]
+    fn the_log_is_lined_up_with_the_first_frame() {
+        let mut log = InputLog {
+            version: 1,
+            screen: [100.0, 100.0],
+            moves: vec![[0.1, 1.0, 1.0], [0.3, 2.0, 2.0], [1.0, 3.0, 3.0]],
+            clicks: vec![[0.2, 1.0, 1.0], [1.4, 3.0, 3.0]],
+            keys: vec![0.3, 2.0, 4.8],
+        };
+        align(&mut log, 0.4, 5.0);
+        assert_eq!(log.moves, [[0.0, 2.0, 2.0], [0.6, 3.0, 3.0]]);
+        assert_eq!(log.clicks, [[1.0, 3.0, 3.0]]);
+        assert_eq!(log.keys, [1.6]);
+    }
 
     #[test]
     fn the_log_sits_beside_its_recording_and_reads_back() {

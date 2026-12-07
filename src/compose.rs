@@ -1177,9 +1177,9 @@ pub fn build_cursor_ass(clip: &Clip) -> Option<String> {
     let n = (span * CURSOR_RATE).ceil() as usize;
 
     // Where the pointer was at each sample, held from the last move, and
-    // when it last moved or clicked.
+    // when it last moved or clicked (at the latest, when the log began).
     let (mut held, mut rested) = (Vec::with_capacity(n + 1), Vec::with_capacity(n + 1));
-    let (mut m, mut c, mut pos, mut active) = (0, 0, (first.1, first.2), 0.0f64);
+    let (mut m, mut c, mut pos, mut active) = (0, 0, (first.1, first.2), -begin);
     for k in 0..=n {
         let t = k as f64 / CURSOR_RATE;
         while m < moves.len() && moves[m].0 <= t {
@@ -1213,7 +1213,12 @@ pub fn build_cursor_ass(clip: &Clip) -> Option<String> {
          Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     );
     let time = |t: f64| ass_time(Duration::from_secs_f64(t.max(0.0)));
-    for &(t, x, y) in clicks.iter().filter(|c| (0.0..span).contains(&c.0)) {
+    // A pointer on another display (macOS logs global points) is not drawn.
+    let on_screen = |x: f64, y: f64| (0.0..=w).contains(&x) && (0.0..=h).contains(&y);
+    for &(t, x, y) in clicks
+        .iter()
+        .filter(|c| (0.0..span).contains(&c.0) && on_screen(c.1, c.2))
+    {
         let r = h * 0.03;
         writeln!(
             doc,
@@ -1253,8 +1258,9 @@ pub fn build_cursor_ass(clip: &Clip) -> Option<String> {
             Cursor::HideIdle => 1.0 - ((rested[k] - CURSOR_IDLE) / CURSOR_FADE).clamp(0.0, 1.0),
             _ => 1.0,
         };
-        let alpha = ((1.0 - shown) * 255.0).round() as u8;
         let (a, b) = (smooth[k], smooth[k + 1]);
+        let shown = if on_screen(a.0, a.1) { shown } else { 0.0 };
+        let alpha = ((1.0 - shown) * 255.0).round() as u8;
         match &mut pending {
             Some(e) if a == b && e.2 == e.3 && e.3 == a && e.4 == alpha => e.1 = t1,
             _ => {

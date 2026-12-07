@@ -240,8 +240,11 @@ pub fn pointer_samples(
         }
     }
     events.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // On another display (macOS reports global points), not on this recording.
+    let on_screen = |(x, y): (f64, f64)| (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y);
     events
         .into_iter()
+        .filter(|&(_, at)| on_screen(at))
         .map(|(t, at)| ((t - begin) / speed, area(at)))
         .filter(|(t, _)| (0.0..clip_length).contains(t))
         .collect()
@@ -354,14 +357,15 @@ mod tests {
         assert_eq!(drift(&[], 4.0)[0].center, Some((0.5, 0.5)));
     }
 
-    /// Clicks zoom where they land; typing zooms where the last click put the caret.
+    /// Clicks zoom where they land; typing zooms where the last click put the
+    /// caret; nothing off the recorded screen counts.
     #[test]
     fn a_log_zooms_on_its_clicks_and_typing() {
         let log = InputLog {
             version: 1,
             screen: [1000.0, 500.0],
             moves: vec![[0.0, 100.0, 100.0]],
-            clicks: vec![[2.0, 800.0, 400.0]],
+            clicks: vec![[2.0, 800.0, 400.0], [2.1, 1500.0, 400.0]],
             keys: vec![1.0, 2.5],
         };
         // The clip starts 0.5s into the log and plays at double speed.
@@ -370,7 +374,8 @@ mod tests {
             |s: &(f64, Option<Area>)| (s.0, s.1.map(|a| ((a.0 + a.2) / 2.0, (a.1 + a.3) / 2.0)));
         assert_eq!(at(&samples[0]), (0.25, Some((0.1, 0.2))));
         assert_eq!(at(&samples[1]), (0.75, Some((0.8, 0.8))));
-        assert_eq!(at(&samples[2]), (1.0, Some((0.8, 0.8))));
+        // The click on another display, and the typing after it, are not here.
+        assert_eq!(samples.len(), 2);
         assert!(!plan(&samples, 5.0).is_empty());
     }
 

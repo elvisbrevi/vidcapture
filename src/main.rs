@@ -162,10 +162,14 @@ fn run_capture(args: StartArgs) -> anyhow::Result<Vec<PathBuf>> {
     } else {
         terminal::print_saved(&path);
         let mut written = vec![path.clone()];
-        if let Some(recorder) = recorder {
-            let log = recorder.finish(&path)?;
-            eprintln!("Input log saved to {}", log.display());
-            written.push(log);
+        // The video is saved either way; a failed log only loses the extras.
+        match recorder.map(|r| r.finish(&path)) {
+            Some(Ok(log)) => {
+                eprintln!("Input log saved to {}", log.display());
+                written.push(log);
+            }
+            Some(Err(e)) => terminal::print_warning(&format!("The input log was not saved: {e}")),
+            None => {}
         }
         Ok(written)
     }

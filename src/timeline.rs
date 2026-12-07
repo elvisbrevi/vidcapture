@@ -2019,6 +2019,16 @@ fn resolve_pointer(
             offset,
             ass: None,
         }),
+        // Only a clip that asked for the log fails on it; others render as before.
+        Err(e) if !wants => {
+            crate::terminal::print_warning(&format!(
+                "{}: ignoring {}, which is not a readable input log: {}",
+                path,
+                log_path.display(),
+                e
+            ));
+            None
+        }
         Err(e) => {
             issues.push(Issue::new(
                 "invalid_input_log",
@@ -3194,7 +3204,9 @@ mod tests {
         );
         assert!(t.clips[1].pointer.is_none());
 
-        let json = r##"{"clips":[{"source":"bad.mp4"},{"source":"plain.mp4","cursor":"show"},
+        let json = r##"{"clips":[{"source":"bad.mp4"}]}"##;
+        assert!(resolve(parse(json).unwrap(), &dir, &probe).is_ok());
+        let json = r##"{"clips":[{"source":"bad.mp4","cursor":"show"},{"source":"plain.mp4","cursor":"show"},
                                  {"source":"rec.mp4","cursor":"spin","input_offset":5}]}"##;
         let issues = resolve(parse(json).unwrap(), &dir, &probe).unwrap_err();
         let codes: Vec<_> = issues.iter().map(|i| i.code).collect();

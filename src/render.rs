@@ -175,8 +175,7 @@ fn render_one(
     for (i, clip) in timeline.clips.iter_mut().enumerate() {
         if let Some(doc) = compose::build_cursor_ass(clip) {
             let file = temp_path(&format!("cursor{i}.ass"));
-            std::fs::write(&file, doc)?;
-            cursor_paths.push(file.clone());
+            cursor_paths.push((file.clone(), doc));
             clip.pointer
                 .as_mut()
                 .expect("a cursor comes from a log")
@@ -184,6 +183,9 @@ fn render_one(
         }
     }
     let result = (|| {
+        for (file, doc) in &cursor_paths {
+            std::fs::write(file, doc)?;
+        }
         if let Some(ass) = &ass_path {
             std::fs::write(ass, compose::build_ass(&timeline))?;
             if !timeline.fonts.is_empty() {
@@ -204,7 +206,7 @@ fn render_one(
         let _ = std::fs::remove_file(ass);
         let _ = std::fs::remove_dir_all(compose::fonts_dir(ass));
     }
-    for file in cursor_paths {
+    for (file, _) in cursor_paths {
         let _ = std::fs::remove_file(file);
     }
     result?;
@@ -263,19 +265,21 @@ pub fn run_zoom(args: ZoomArgs) -> anyhow::Result<()> {
     let range = args
         .validate_range(info.duration.unwrap_or(Duration::MAX))
         .map_err(anyhow::Error::msg)?;
-    let log = crate::input_log::sidecar_path(&args.source);
-    let keys = match std::fs::read_to_string(&log) {
-        // A `start --log-input` recording zooms on its clicks and typing.
-        Ok(json) => {
-            let log: crate::input_log::InputLog = serde_json::from_str(&json)
-                .map_err(|e| anyhow::anyhow!("Cannot read {}: {}", log.display(), e))?;
-            let length = range.length.as_secs_f64();
+    // A `start --log-input` recording zooms on its clicks and typing; with
+    // none in the range, or no readable log, on the pixels that change.
+    let length = range.length.as_secs_f64();
+    let from_log = std::fs::read_to_string(crate::input_log::sidecar_path(&args.source))
+        .ok()
+        .and_then(|json| serde_json::from_str::<crate::input_log::InputLog>(&json).ok())
+        .map(|log| {
             zoom::plan(
                 &zoom::pointer_samples(&log, range.start.as_secs_f64(), length, 1.0),
                 length,
             )
-        }
-        Err(_) => {
+        });
+    let keys = match from_log {
+        Some(keys) if !keys.is_empty() => keys,
+        _ => {
             follow_activity(
                 &args.source,
                 range.start,
@@ -340,18 +344,20 @@ fn resolve_auto_zoom(timeline: &mut Timeline, verbose: bool) -> anyhow::Result<(
                 path, start, size, ..
             } => {
                 let drifted;
-                (clip.zoom, drifted) = match &clip.pointer {
-                    // Clicks and typing say where the work is better than pixels.
-                    Some(p) => {
-                        let samples = zoom::pointer_samples(
-                            &p.log,
-                            start.as_secs_f64() - p.offset,
-                            clip.length.as_secs_f64(),
-                            clip.speed,
-                        );
-                        zoom::keys_or_drift(&samples, clip.length.as_secs_f64(), clip.zoom_fallback)
-                    }
-                    None => follow_activity(
+                // Clicks and typing say where the work is better than pixels;
+                // with none in this clip (scrolling, shortcuts), read the pixels.
+                let from_log = clip.pointer.as_ref().map(|p| {
+                    let samples = zoom::pointer_samples(
+                        &p.log,
+                        start.as_secs_f64() - p.offset,
+                        clip.length.as_secs_f64(),
+                        clip.speed,
+                    );
+                    zoom::plan(&samples, clip.length.as_secs_f64())
+                });
+                (clip.zoom, drifted) = match from_log {
+                    Some(keys) if !keys.is_empty() => (keys, false),
+                    _ => follow_activity(
                         path,
                         *start,
                         clip.length,
