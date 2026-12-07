@@ -721,7 +721,7 @@ pub fn resolve(
     // With a broken clip the length is unknown: skip the end-of-video checks
     // rather than report every window as past it.
     let clips_ok = !clips.is_empty() && issues.is_empty();
-    let (duration, marks) = if clips_ok {
+    let (duration, spans) = if clips_ok {
         let t = Timeline {
             width,
             height,
@@ -734,19 +734,15 @@ pub fn resolve(
             audio: vec![],
             effects: vec![],
         };
-        let marks = t
-            .spans()
-            .into_iter()
-            .zip(&clips)
-            .filter_map(|((start, end, _, _), c)| Some((c.id.clone()?, start, end)))
-            .collect();
-        (t.duration(), Some(marks))
+        let spans = t.spans().iter().map(|s| (s.0, s.1)).collect();
+        (t.duration(), Some(spans))
     } else {
         (Duration::MAX, None)
     };
     let clock = Clock {
         duration,
-        marks: marks.as_ref(),
+        ids: &ids,
+        spans,
     };
 
     let mut texts = Vec::new();
@@ -1558,8 +1554,11 @@ fn window(
 /// The rendered video's clock, for times that may refer to clips.
 struct Clock<'a> {
     duration: Duration,
-    /// Each clip id's start and end; `None` while a clip is broken.
-    marks: Option<&'a Vec<(String, Duration, Duration)>>,
+    /// Every clip's `id`, in order.
+    ids: &'a [Option<String>],
+    /// Every clip's start and end; `None` while any part of the timeline
+    /// is broken, when the clock cannot be worked out.
+    spans: Option<Vec<(Duration, Duration)>>,
 }
 
 impl Clock<'_> {
@@ -1575,20 +1574,21 @@ impl Clock<'_> {
             return time(value, path, issues);
         };
         let text = text.trim();
-        // The first sign right after the anchor: a '-' inside an id
-        // (`my-clip.start`) is not the offset's.
-        let split = text.match_indices(['+', '-']).map(|(i, _)| i).find(|&i| {
-            let base = &text[..i];
-            base == "end" || base.ends_with(".start") || base.ends_with(".end")
-        });
+        // The sign right after the anchor: a '-' inside an id (`my-clip.start`,
+        // `end-card.start`) is not the offset's.
+        let signs = || text.match_indices(['+', '-']).map(|(i, _)| i);
+        let split = signs()
+            .find(|&i| {
+                text[..i].trim_end().ends_with(".start") || text[..i].trim_end().ends_with(".end")
+            })
+            .or_else(|| signs().find(|&i| text[..i].trim_end() == "end"));
         let (base, offset) = split.map_or((text, ""), |i| text.split_at(i));
-        let anchor = match base.rsplit_once('.') {
-            None if base == "end" => Some(self.duration),
+        let anchor = match base.trim_end().rsplit_once('.') {
+            // Unknown while the timeline is broken; that error is reported.
+            None if base.trim_end() == "end" => self.spans.as_ref().map(|_| self.duration),
             Some((id, edge @ ("start" | "end"))) => {
-                // With a broken clip the error is already reported there.
-                let marks = self.marks?;
-                let Some((_, start, end)) = marks.iter().find(|(name, ..)| name == id) else {
-                    let known: Vec<&str> = marks.iter().map(|(name, ..)| name.as_str()).collect();
+                let Some(k) = self.ids.iter().position(|x| x.as_deref() == Some(id)) else {
+                    let known: Vec<&str> = self.ids.iter().flatten().map(String::as_str).collect();
                     issues.push(Issue::new(
                         "unknown_clip_id",
                         path,
@@ -1601,17 +1601,23 @@ impl Clock<'_> {
                     ));
                     return None;
                 };
-                Some(if edge == "start" { *start } else { *end })
+                let (start, end) = self.spans.as_ref()?[k];
+                Some(if edge == "start" { start } else { end })
             }
             _ => None,
         };
         let Some(anchor) = anchor else {
-            return time(value, path, issues);
+            return if base.trim_end() == "end" {
+                None
+            } else {
+                time(value, path, issues)
+            };
         };
         if offset.is_empty() {
             return Some(anchor);
         }
         let (sign, rest) = offset.split_at(1);
+        let rest = rest.trim();
         let delta = rest
             .parse()
             .map_or_else(|_| TimeSpec::Text(rest.to_string()), TimeSpec::Seconds);
@@ -1801,7 +1807,7 @@ mod tests {
                                {"id": "end", "color": "#000000", "length": "2s"}],
                      "text": [{"text": "x", "from": "b.start"}]}"##
             ),
-            ["duplicate_clip_id", "invalid_clip_id"]
+            ["duplicate_clip_id", "invalid_clip_id", "unknown_clip_id"]
         );
         assert_eq!(
             codes(
@@ -1810,6 +1816,21 @@ mod tests {
             ),
             ["unknown_clip_id", "invalid_time"]
         );
+        // A broken timeline still names a bad id, and "end" does not overflow.
+        assert_eq!(
+            codes(
+                r##"{"font": "a,b", "clips": [{"id": "end-card", "color": "#000000", "length": "2s"}],
+                     "text": [{"text": "x", "from": "chta.start"}, {"text": "y", "from": "end+0.5", "length": 1},
+                              {"text": "z", "from": "end", "length": 1}]}"##
+            ),
+            ["invalid_font", "unknown_clip_id"]
+        );
+        let t = resolve_str(
+            r##"{"clips": [{"id": "end-card", "color": "#000000", "length": "2s"}],
+                 "text": [{"text": "x", "from": "end-card.start + 0.5", "to": "end - 0.5s"}]}"##,
+        )
+        .unwrap();
+        assert_eq!((ms(t.texts[0].start), ms(t.texts[0].length)), (500, 1000));
     }
 
     #[test]
