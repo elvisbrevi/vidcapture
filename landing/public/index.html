@@ -221,16 +221,17 @@
     </header>
     <p>
       Turns a JSON timeline into a launch-trailer style video in one ffmpeg
-      pass: clips with transitions, styled and animated text (pop, typewriter,
-      glitch, slide…), color bars, music placed anywhere with fades and
-      automatic ducking, built-in sound effects (whoosh, hit, boom, riser,
-      click), eased zoom keyframes, and timed effects (glitch, flash, shake,
-      vignette, grain).
+      pass: clips in a window over a gradient, transitions and speed ramps,
+      styled and animated text (pop, mask reveal, marker, ticker…), animated
+      bars, music with ducking and cuts snapped to the beat, built-in sound
+      effects, eased zoom that follows the cursor and clicks, and timed
+      effects (zoom punch, light leak, motion blur, spotlight, glitch…). One
+      run also writes the web copy, GIF, WebM and poster.
     </p>
 
     <figure class="player">
       <video class="trailer" src="/trailer.mp4" poster="/trailer.jpg" controls preload="none" playsinline width="1920" height="1080"></video>
-      <figcaption>This trailer, rendered by <code>vidcapture render</code> from one timeline.</figcaption>
+      <figcaption>This trailer, recorded with <code>vidcapture start --log-input</code> and rendered by <code>vidcapture render</code> from <a href="https://github.com/elvisbrevi/vidcapture/blob/main/landing/trailer/trailer.json">one timeline</a>.</figcaption>
     </figure>
 
 <pre class="snippet"><code>{
