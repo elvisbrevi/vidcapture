@@ -42,8 +42,13 @@ look at a preview, and render.
    and a `hint`. Fix them all and check again. On success it reports the total
    `duration` — use it to verify the beat sheet — and `warnings` in the same
    shape: texts too short to read, texts in the same spot at once, an empty
-   first frame, text under a vertical feed's buttons. Fix them unless the
-   user asked for that on purpose.
+   or flat first frame, text under a vertical feed's buttons, text outside
+   the central 90% (`outside_safe_zone`) or running into a bar
+   (`text_on_bar`), and `low_contrast` text (it draws the timeline once,
+   without text, and compares each unboxed text's color with the picture
+   behind it). Fix them unless the user asked for that on purpose: a
+   `shadow` or `stroke` fixes contrast. With `snap_to_beats`, `snapped` lists
+   every time it moved.
 5. **Preview**: `vidcapture render trailer.json --preview` writes
    `trailer_preview.mp4` and `trailer_preview.png`, a contact sheet of 8 frames.
    Look at the sheet: text readable and not overlapping, zooms framing the
@@ -72,7 +77,11 @@ look at a preview, and render.
   `chat.end` and one starting on `style.start` meet without overlapping.
   `--check` prints every clip's `start`, `end`, `visible_from`, `visible_to`.
 - A moment in a clip's source plays at that clip's `visible_from` (from
-  `--check`) + (moment − clip's `from`) / `speed`.
+  `--check`) + (moment − clip's `from`) / `speed`. With a ramp, add up each
+  step: `[{"at": 1, "rate": 4}, {"at": 5, "rate": 1}]` plays source 0–1s in
+  1s, 1–5s in 1s, then at normal speed.
+- `"sfx": "auto"` on a text or effect places its sound on the same `from`,
+  so moving the text moves the sound.
 
 ## Style recipes
 
@@ -175,7 +184,9 @@ text with `position: "top"` or `"bottom"`; fast cuts (1.5–2.5s).
 - Hit sounds land exactly on a cut or a text's `from`; a riser ends there.
 - Zoom in before the action happens (start the move ~0.4s early) and hold.
 - Show results, not typing: a command or form that takes 6s to fill plays at
-  `speed` 3, and the result it produces stays at 1. Zoom times are on the
+  `speed` 3, and the result it produces stays at 1. In one clip, ramp it:
+  `"speed": [{"at": 0, "rate": 4}, {"at": 6, "rate": 1}]` (source seconds
+  from `from`) skims the typing and lands on the result at normal speed. Zoom times are on the
   sped-up clock, so give a sped-up clip `"zoom": "auto"` rather than pasting
   `vidcapture zoom` output.
 - Vary the rhythm: cut on every 2nd or 4th beat or on musical phrases, not on
@@ -188,7 +199,39 @@ text with `position: "top"` or `"bottom"`; fast cuts (1.5–2.5s).
 - Clips' own audio is usually noise in a trailer: `volume: 0` unless it is a
   voice or a meaningful sound.
 - Music is the user's file; never invent one. Without music, build the
-  soundtrack from `riser`, `hit`, `boom`, `whoosh`, `click`.
+  soundtrack from the built-in sounds: `{"sfx": "beat", "bpm": 110,
+  "volume": 0.5}` as a minimal bed, `riser`/`rise-short` before a reveal,
+  `hit`/`boom` on it, `whoosh`/`swoosh-reverse` on cuts, `pop` on badges.
+- `"sfx": "auto"` on texts and effects gives each its matching sound (pop,
+  typing, glitch, whoosh; hit on `zoom-punch`, boom on `shake`). Use it on
+  a few key moments, not on every text.
+
+## Music and the beat
+
+- Measure the song: `vidcapture beats music.mp3` prints `{"bpm", "first_beat"}`.
+  Put both on its audio layer (`"bpm": 128, "first_beat": 0.42`) and set
+  `"snap_to_beats": true` on the timeline: cuts and the starts of texts,
+  effects and sound effects within a quarter beat move onto the beat (a
+  video clip only gets shorter). Plan cuts on every 2nd or 4th beat
+  (60 / bpm seconds apart) and let the snap fix the last few milliseconds.
+  If `bpm` sounds doubled or halved, halve or double it by hand.
+- Without a song, the `beat` sound is the grid: `{"sfx": "beat", "bpm": 120}`.
+- Where to get music (licences change: open the track's page and read its
+  licence before using it, and keep the credit line the user must publish):
+  - **Pixabay Music**: Pixabay Content License, commercial use with no
+    credit needed; some tracks are registered with YouTube Content ID, so
+    check the track page before publishing on YouTube.
+  - **YouTube Audio Library**: cleared for videos on YouTube; for a landing
+    page or X, check each track's licence column, and credit `CC BY` tracks.
+  - **incompetech.com (Kevin MacLeod)**: CC BY 4.0 (some older tracks 3.0):
+    credit "Title Kevin MacLeod (incompetech.com), Licensed under Creative
+    Commons: By Attribution 4.0" where viewers can find it.
+  - **Free Music Archive**: a licence per track; skip `NC` (non-commercial)
+    for a product launch and `ND` (no derivatives), since cutting and
+    mixing the track changes it.
+  If you cannot open those sites from where you run (a sandbox's network
+  allow list), say so and ask the user for the file and its licence; never
+  guess a licence.
 
 ## When something fails
 

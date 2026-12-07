@@ -20,6 +20,7 @@ Never modifies the source video: `cut` and `label` always write a new file.
 | trim fast, keyframe precision is fine | add `--fast` to `cut` |
 | caption moments of a video | `vidcapture label <FILE> -l "<SPEC>" [-l "<SPEC>" …] --json` |
 | make a trailer, teaser, or promo | `vidcapture render <TIMELINE.json> --json`: follow the `vidcapture-trailer` skill |
+| time cuts to a song | `vidcapture beats <MUSIC>` prints `{"bpm", "first_beat"}` for the timeline's audio layer |
 
 Always pass `--json`. Chain commands by feeding the `output` of one result
 into the next (record, then cut, then label).
@@ -37,7 +38,8 @@ With `--json`, the last line on stdout is one object:
   `start -e`, it is a glob (`…_seg*.mp4`) matching every segment.
   `outputs` lists every file written; `render` writes several with
   `--variants 1920x1080,1080x1920`, `--web`, `--gif`, `--webm` or
-  `--poster <TIME>`, and `output` is the first of them.
+  `--poster <TIME>`, and `output` is the first of them. `zoom` and `beats`
+  give their keyframes or `{"bpm", "first_beat"}` under `result`.
 - Exit code `1` with `ok: false`: `error` says what went wrong and how to fix
   it (e.g. the command that installs ffmpeg). Nothing partial is left behind;
   a `render` that already finished some of its files keeps them and names

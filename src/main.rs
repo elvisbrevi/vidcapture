@@ -1,3 +1,4 @@
+mod beats;
 mod capture;
 mod cli;
 mod compose;
@@ -29,12 +30,19 @@ fn main() {
 
     let args = Args::parse();
 
+    // What zoom and beats print: alone, or under `result` with --json.
+    let mut data = None;
+    let mut printed = |value: serde_json::Value| {
+        data = Some(value);
+        vec![]
+    };
     let (name, result) = match args.command {
         Command::Start(start_args) => ("start", run_capture(start_args)),
         Command::Cut(cut_args) => ("cut", cut::run(cut_args).map(|p| vec![p])),
         Command::Label(label_args) => ("label", label::run(label_args).map(|p| vec![p])),
         Command::Render(render_args) => ("render", render::run(render_args)),
-        Command::Zoom(zoom_args) => ("zoom", render::run_zoom(zoom_args).map(|_| vec![])),
+        Command::Zoom(zoom_args) => ("zoom", render::run_zoom(zoom_args).map(&mut printed)),
+        Command::Beats(beats_args) => ("beats", beats::run(beats_args).map(&mut printed)),
         Command::Help => {
             terminal::print_help();
             return;
@@ -45,7 +53,16 @@ fn main() {
         terminal::print_error(&e.to_string());
     }
     if args.json {
-        println!("{}", json_result(name, &result, terminal::take_warnings()));
+        let mut json = json_result(name, &result, terminal::take_warnings());
+        if let Some(value) = data {
+            json["result"] = value;
+        }
+        println!("{json}");
+    } else if let Some(value) = data {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&value).expect("a value is JSON")
+        );
     }
     if result.is_err() {
         std::process::exit(1);

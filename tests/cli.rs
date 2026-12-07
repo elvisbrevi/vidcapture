@@ -689,6 +689,111 @@ fn render_end_to_end_with_every_layer() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A speed ramp, a `beat` bed and cued sounds render together, and `beats`
+/// reads the tempo back from the result.
+#[test]
+fn render_ramp_and_beat_then_measure_it() {
+    let dir = std::env::temp_dir().join("vidcapture_render_e2e_beats");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    create_test_video(&dir.join("demo.mp4"), 6);
+    std::fs::write(
+        dir.join("trailer.json"),
+        r##"{
+          "size": "320x240",
+          "snap_to_beats": true,
+          "clips": [
+            {"source": "demo.mp4", "from": 0, "to": 6, "speed": [{"at": 1, "rate": 4}, {"at": 5, "rate": 1}]},
+            {"color": "#000000", "length": 2.9}
+          ],
+          "text": [{"text": "Pop", "animate": "pop", "from": 1.1, "length": 1.5, "sfx": "auto"}],
+          "effects": [{"type": "shake", "from": 3, "length": 0.5, "sfx": "auto"}],
+          "audio": [{"sfx": "beat", "bpm": 100, "volume": 0.8}]
+        }"##,
+    )
+    .unwrap();
+    let timeline = dir.join("trailer.json");
+    let check = vidcapture(&["render", timeline.to_str().unwrap(), "--check"]);
+    let report: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
+    // A beat every 0.6s: the cut at 3s is on one; the pop's text and its
+    // sound move from 1.1s to 1.2s.
+    assert_eq!(report["snapped"][0]["path"], "text[0].from", "{report}");
+    assert_eq!(report["snapped"][0]["to"], "1.200s", "{report}");
+    assert_eq!(report["snapped"][1]["path"], "text[0].sfx.at", "{report}");
+    assert_eq!(report["snapped"].as_array().unwrap().len(), 2, "{report}");
+
+    let result = vidcapture(&["render", timeline.to_str().unwrap()]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let output = dir.join("trailer.mp4");
+    let length = media_length_ms(&output);
+    assert!(
+        (5850..=6000).contains(&length),
+        "rendered length {}ms",
+        length
+    );
+    let beats = vidcapture(&["beats", output.to_str().unwrap()]);
+    let found: serde_json::Value = serde_json::from_slice(&beats.stdout).unwrap();
+    let bpm = found["bpm"].as_f64().unwrap();
+    assert!((bpm - 100.0).abs() < 0.6, "{found}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--check` draws the timeline once to judge what text sits on and the
+/// first frame.
+#[test]
+fn render_check_flags_low_contrast_and_a_flat_first_frame() {
+    let dir = std::env::temp_dir().join("vidcapture_render_e2e_picture_check");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    create_test_video(&dir.join("red.mp4"), 2);
+    std::fs::write(
+        dir.join("trailer.json"),
+        r##"{
+          "size": "320x240",
+          "clips": [{"source": "red.mp4"}, {"color": "#ffffff", "length": 3}],
+          "text": [
+            {"text": "White", "position": "center", "from": 2, "length": 1.5},
+            {"text": "Dark", "position": "top", "color": "#111111", "from": 3.5, "length": 1.5},
+            {"text": "Gone", "position": "bottom", "offset": [0, 0.3], "from": 0.2, "length": 1.5}
+          ]
+        }"##,
+    )
+    .unwrap();
+    let check = vidcapture(&[
+        "render",
+        dir.join("trailer.json").to_str().unwrap(),
+        "--check",
+    ]);
+    let report: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
+    let codes: Vec<(String, String)> = report["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| {
+            (
+                w["code"].as_str().unwrap().into(),
+                w["path"].as_str().unwrap().into(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        codes,
+        vec![
+            ("outside_safe_zone".to_string(), "text[2]".to_string()),
+            ("flat_first_frame".to_string(), "clips[0]".to_string()),
+            ("low_contrast".to_string(), "text[0]".to_string())
+        ],
+        "{report}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A transition after a cut renders: the joined clips keep one timebase.
 #[test]
 fn render_transition_after_a_cut() {

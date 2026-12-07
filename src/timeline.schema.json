@@ -8,6 +8,7 @@
   "$defs": {
     "time": { "type": ["number", "string"], "description": "Seconds, or a timespec such as \"2.5s\"." },
     "clockTime": { "type": ["number", "string"], "description": "A time on the rendered video: seconds, a timespec, \"end\", or a clip's \"<id>.start\" / \"<id>.end\", each optionally followed by +/- a time (\"chat.start+0.3\", \"end-0.5s\"). A clip starts and ends in the middle of its transitions; `--check` lists every clip's start and end." },
+    "cue": { "enum": ["auto", "whoosh", "hit", "boom", "riser", "click", "swoosh-reverse", "glitch", "pop", "typing", "rise-short", "beat"], "description": "A sound when this starts. auto picks the one that goes with it: pop → pop, typewriter → typing (as long as the letters take), glitch → glitch, slide-up/slide-left → whoosh; effects glitch → glitch, zoom-punch → hit, shake → boom. Anything else needs a sound named." },
     "color": { "type": "string", "description": "#RRGGBB with an optional @alpha (\"#000000@0.6\"). ffmpeg color names also work for bars and backgrounds." },
     "frame": {
       "description": "\"window\" (the defaults below), \"none\", or a window with its own settings. The window takes the footage's aspect ratio, as large as fits inside the padding; a framed clip's `fit` is ignored. Zoom moves the whole picture, window and background together: a scale of about 1.2 fills the frame with the window.",
@@ -57,6 +58,7 @@
     },
     "frame": { "$ref": "#/$defs/frame", "description": "Shows every video and image clip in a window with rounded corners and a shadow, over `background`. Color clips are never framed. A clip's own `frame` overrides it." },
     "font": { "type": "string", "description": "Font family for all text, as installed on the system or loaded from `fonts`. Default Arial." },
+    "snap_to_beats": { "type": "boolean", "description": "Move cuts and the starts of texts, effects and sound effects onto the nearest beat when they are within a quarter beat of it. The beat comes from the first audio layer with a bpm (or the beat sound). A video clip only gets shorter; what follows a moved cut moves with it. `--check` lists every move under snapped." },
     "fonts": { "type": "array", "items": { "type": "string" }, "description": "Font files (.ttf, .otf, .ttc) to load besides the installed fonts, relative to the timeline, e.g. [\"assets/Inter-Black.ttf\"]. Refer to them by family name in `font`. Needs an ffmpeg whose ass filter has fontsdir." },
     "clips": {
       "type": "array",
@@ -75,7 +77,7 @@
           "length": { "$ref": "#/$defs/time", "description": "How long the clip plays. Required for color and image clips. For a video it is source time, like to - from: a `speed` divides it." },
           "fit": { "enum": ["contain", "cover"], "description": "contain letterboxes (default); cover fills the frame and crops." },
           "volume": { "type": "number", "minimum": 0, "maximum": 4, "description": "Volume of the clip's own audio. Default 1; 0 mutes it." },
-          "speed": { "type": "number", "minimum": 0.5, "maximum": 8, "description": "Playback rate of a video clip. Default 1; 3 skims through typing or waiting. from/to still pick the source; the clip plays for (to - from) / speed, and zoom times are on that sped-up clock." },
+          "speed": { "oneOf": [ { "type": "number", "minimum": 0.5, "maximum": 8 }, { "type": "array", "minItems": 1, "items": { "type": "object", "additionalProperties": false, "required": ["at", "rate"], "properties": { "at": { "$ref": "#/$defs/time", "description": "Seconds of the source from `from` where this rate starts; each after the one before." }, "rate": { "type": "number", "minimum": 0.5, "maximum": 8 } } } } ], "description": "Playback rate of a video clip. Default 1; 3 skims through typing or waiting. from/to still pick the source; the clip plays for (to - from) / speed, and zoom times are on that sped-up clock. A list ramps it: [{\"at\": 1, \"rate\": 4}, {\"at\": 5, \"rate\": 1}] plays the source at 1 until 1s, at 4 from 1s to 5s, then at 1; the sound follows each step." },
           "cursor": { "enum": ["show", "hide-idle", "none"], "description": "For a video recorded with `vidcapture start --log-input` (its <name>.input.json sits beside it): show (default) redraws a larger, smoothed pointer with a ripple on each click; hide-idle fades it out after 1.5s at rest; none draws nothing. The log also drives \"zoom\": \"auto\" (clicks and typing)." },
           "input_offset": { "type": "number", "minimum": -2, "maximum": 2, "description": "Seconds added to the input log's times to line them up with the video, e.g. -0.2 if clicks show up late. Default 0." },
           "zoom": {
@@ -151,7 +153,8 @@
           "marker": { "type": "string", "description": "Color of a marker stroke swept under the words written between ** in `text`. Needs the font in `fonts`; not for split or stat." },
           "radius": { "type": "number", "minimum": 0, "maximum": 1000, "description": "Rounds the box of a lower-third, caption or badge, in pixels; 1000 makes a pill. Needs the font in `fonts`." },
           "highlight": { "type": "string", "description": "Color for the words written between ** in `text`: \"Answers in Teams **as you**\". Without it, ** is shown as is." },
-          "offset": { "type": "array", "items": { "type": "number", "minimum": -1, "maximum": 1 }, "minItems": 2, "maxItems": 2, "description": "[x, y] shift from the position, as fractions of the frame. A text at the top or bottom also moves clear of a bar on that edge by itself." }
+          "offset": { "type": "array", "items": { "type": "number", "minimum": -1, "maximum": 1 }, "minItems": 2, "maxItems": 2, "description": "[x, y] shift from the position, as fractions of the frame. A text at the top or bottom also moves clear of a bar on that edge by itself." },
+          "sfx": { "$ref": "#/$defs/cue" }
         }
       }
     },
@@ -183,7 +186,7 @@
         "additionalProperties": false,
         "properties": {
           "source": { "type": "string", "description": "Music or sound file." },
-          "sfx": { "enum": ["whoosh", "hit", "boom", "riser", "click"], "description": "Built-in sound, generated by ffmpeg. whoosh for transitions, hit/boom on a title, riser before a reveal, click for UI." },
+          "sfx": { "enum": ["whoosh", "hit", "boom", "riser", "click", "swoosh-reverse", "glitch", "pop", "typing", "rise-short", "beat"], "description": "Built-in sound, generated by ffmpeg. whoosh for transitions and swoosh-reverse into a cut, hit/boom on a title, riser (2s) or rise-short (0.8s) before a reveal, click for UI, pop on a badge or pop-in, glitch on a glitch, typing under typed text. beat is a minimal kick and hi-hat bed at `bpm` (default 120) that plays to the end of the video." },
           "at": { "$ref": "#/$defs/clockTime", "description": "Where the layer starts on the timeline. Default 0." },
           "from": { "$ref": "#/$defs/time", "description": "Start inside the source file." },
           "to": { "$ref": "#/$defs/time", "description": "End inside the source file." },
@@ -192,7 +195,9 @@
           "fade_in": { "$ref": "#/$defs/time" },
           "fade_out": { "$ref": "#/$defs/time" },
           "loop": { "type": "boolean", "description": "Repeat the source to fill the length." },
-          "duck": { "type": "boolean", "description": "Lower this layer (music) whenever any non-ducked sound plays: sound effects or the clips' own audio." }
+          "duck": { "type": "boolean", "description": "Lower this layer (music) whenever any non-ducked sound plays: sound effects or the clips' own audio." },
+          "bpm": { "type": "number", "minimum": 40, "maximum": 240, "description": "Tempo of a music file or of the beat sound. `vidcapture beats music.mp3` measures a song's. Gives snap_to_beats its beat." },
+          "first_beat": { "$ref": "#/$defs/time", "description": "Music file with a bpm: when its first beat falls, in the file (as `vidcapture beats` prints it). Default 0." }
         }
       }
     },
@@ -215,7 +220,8 @@
           "preset": { "enum": ["teal-orange", "warm", "cool", "contrast"], "description": "color-grade only." },
           "lut": { "type": "string", "description": "color-grade only: a .cube 3D LUT file, instead of preset." },
           "rect": { "type": "array", "items": { "type": "number", "minimum": 0, "maximum": 1 }, "minItems": 4, "maxItems": 4, "description": "spotlight only, required: the lit area [x, y, width, height] as fractions of the frame." },
-          "radius": { "type": "number", "minimum": 0, "maximum": 500, "description": "spotlight only: corner radius of the lit area in pixels. Default 24." }
+          "radius": { "type": "number", "minimum": 0, "maximum": 500, "description": "spotlight only: corner radius of the lit area in pixels. Default 24." },
+          "sfx": { "$ref": "#/$defs/cue" }
         }
       }
     }

@@ -1,5 +1,6 @@
 {
   "size": "1920x1080",
+  "snap_to_beats": true,
   "font": "Inter",
   "fonts": ["fonts/Inter-Bold.otf"],
   "background": { "gradient": ["#0f0f14", "#2a1b3d"], "angle": 135 },
@@ -9,7 +10,8 @@
       "zoom": [ { "at": "0.2s", "over": "1s", "scale": 1.2 } ] },
     { "id": "name", "color": "#140f20", "length": "2.9s",
       "transition": { "type": "fadeblack", "length": "400ms" } },
-    { "id": "demo", "source": "demo.mp4", "from": "1.4s", "to": "8.6s", "speed": 2, "volume": 0,
+    { "id": "demo", "source": "demo.mp4", "from": "1.4s", "to": "8.6s", "volume": 0,
+      "speed": [ { "at": 0, "rate": 3 }, { "at": "4.5s", "rate": 1 } ],
       "zoom": [ { "at": "0.3s", "over": "0.8s", "scale": 1.7, "center": [0.38, 0.22] },
                 { "at": "2.9s", "over": "0.6s", "scale": 1, "center": [0.5, 0.5] } ],
       "transition": { "type": "zoomin", "length": "400ms" } },
@@ -19,22 +21,22 @@
   "text": [
     { "text": "Trailers from JSON", "from": "hook.start+0.3", "to": "hook.end",
       "preset": "lower-third", "radius": 14, "animate": "slide-left", "accent": "#7c3aed" },
-    { "text": "NEW IN 0.10", "from": "name.start+0.1", "to": "name.end", "preset": "badge", "radius": 1000, "animate": "pop", "accent": "#7c3aed" },
+    { "text": "NEW IN 0.14", "from": "name.start+0.1", "to": "name.end", "preset": "badge", "radius": 1000, "animate": "pop", "accent": "#7c3aed", "sfx": "auto" },
     { "text": "Introducing\nProduct **frames**", "from": "name.start+0.3", "to": "name.end", "preset": "split", "case": "upper",
       "animate": "mask-reveal", "exit": "blur", "highlight": "#a78bfa", "shadow": { "blur": 14, "offset": [0, 10] } },
     { "text": "Window, shadow, **gradient**", "from": "demo.start+0.4", "to": "demo.end", "preset": "lower-third",
       "radius": 14, "marker": "#7c3aed", "animate": "slide-left", "accent": "#1e1830" },
-    { "text": "vidcapture 0.10", "from": "cta.start+0.2", "to": "end", "preset": "title", "animate": "words", "weight": "bold" },
+    { "text": "vidcapture 0.14", "from": "cta.start+0.2", "to": "end", "preset": "title", "animate": "words", "weight": "bold" },
     { "text": "cargo install vidcapture", "from": "cta.start+0.5", "to": "end", "preset": "subtitle", "animate": "chars-up" }
   ],
   "audio": [
+    { "sfx": "beat", "bpm": 120, "volume": 0.35, "fade_out": 1 },
     { "sfx": "riser", "at": "name.start-0.2", "length": 0.6 },
-    { "sfx": "hit", "at": "name.start+0.4" },
     { "sfx": "whoosh", "at": "demo.start-0.35" },
     { "sfx": "boom", "at": "cta.start+0.2" }
   ],
   "effects": [
-    { "type": "zoom-punch", "from": "name.start+0.4", "length": 0.35 },
+    { "type": "zoom-punch", "from": "name.start+0.4", "length": 0.35, "sfx": "auto" },
     { "type": "motion-blur", "from": "demo.start+0.3", "length": 0.5, "strength": 0.6 },
     { "type": "flash", "from": "cta.start+0.2", "length": 0.3 },
     { "type": "light-leak", "from": "cta.start+0.2", "length": 1.6, "strength": 0.45, "fade_out": 0.5 }

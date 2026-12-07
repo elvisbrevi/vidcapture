@@ -243,6 +243,7 @@ pub fn format_help_for(platform: Platform) -> String {
     help.push_str("    label    Draw timed text labels onto an existing video file\n");
     help.push_str("    render   Render a trailer from a timeline JSON file\n");
     help.push_str("    zoom     Print zoom keyframes that follow the activity in a video\n");
+    help.push_str("    beats    Print a song's bpm and first beat, for snap_to_beats\n");
     help.push_str("    help     Show this help message with setup instructions\n\n");
     help.push_str("GLOBAL FLAGS:\n");
     help.push_str("        --json               Print the result of a command as one JSON object on stdout:\n");
@@ -291,7 +292,8 @@ pub fn format_help_for(platform: Platform) -> String {
 
     help.push_str("FLAGS (render):\n");
     help.push_str("    <TIMELINE>               Timeline JSON: clips, text, bars, audio, effects.\n");
-    help.push_str("        --check              Validate only; print a JSON report of every problem.\n");
+    help.push_str("        --check              Validate only; print a JSON report of every problem, and\n");
+    help.push_str("                             warnings (contrast, safe zone, flat first frame...).\n");
     help.push_str("        --preview            Fast 360p render plus a contact sheet of frames.\n");
     help.push_str("        --schema             Print the timeline's JSON Schema (every field).\n");
     help.push_str("    -o, --output <PATH>      Output file or directory.\n");
@@ -308,6 +310,9 @@ pub fn format_help_for(platform: Platform) -> String {
     help.push_str("FLAGS (zoom):\n");
     help.push_str("    <SOURCE>                 Video to follow. Prints keyframes for a clip's \"zoom\".\n");
     help.push_str("    -f, --from / -t, --to / -l, --length   Range, as on cut (default: all).\n\n");
+
+    help.push_str("FLAGS (beats):\n");
+    help.push_str("    <SOURCE>                 Music file. Prints {\"bpm\", \"first_beat\"} for its audio layer.\n\n");
 
     help.push_str("LABEL SPEC:\n");
     help.push_str("    A comma-separated list of key=value pairs describing one label:\n");

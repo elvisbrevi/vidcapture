@@ -55,13 +55,16 @@ No GUI, no project files, no export dialog — one binary that shells out to
   one ffmpeg pass: clips with transitions, styled and animated text
   (pop, typewriter, glitch, slide…), color bars, music placed anywhere with
   fades and automatic ducking, built-in sound effects (whoosh, hit, boom,
-  riser, click), eased zoom keyframes, and timed effects (glitch, flash,
+  riser, pop, typing, glitch, a beat…) that can snap to the music's beat,
+  eased zoom keyframes, and timed effects (glitch, flash,
   shake, vignette, grain, zoom-punch, light leak, spotlight, color grade…). Written to be authored by an AI agent: `--check`
   reports every problem as JSON, `--preview` renders a fast draft with a
   contact sheet, `--schema` prints every field. See [Trailers](#trailers).
 - **`zoom`** — Screen Studio–style auto-zoom: finds where a recording's
   activity is (cursor, typing) and prints zoom keyframes that follow it. Or
   write `"zoom": "auto"` on a clip.
+- **`beats`** — prints a song's tempo and first beat, for the timeline's
+  `bpm` and `first_beat`.
 - **One timespec format everywhere** — `10s`, `1500ms`, `1h30m10s`, or
   `00:01:30.500`, accepted by every time-valued flag and label spec key.
 - **No lingering partial files** — a failed capture or cut cleans up after
@@ -181,11 +184,14 @@ vidcapture render trailer.json --variants 1920x1080,1080x1920,1080x1080
                                            # trailer_1920x1080.mp4, trailer_1080x1920.mp4, …
 vidcapture render --schema                 # every field, as JSON Schema
 vidcapture zoom demo.mp4 --from 12s --to 20s   # auto-zoom keyframes to paste
+vidcapture beats music.mp3                 # {"bpm": 128, "first_beat": 0.42}
 ```
 
 - **Clips**: a video (`source`, `from`, `to`/`length`), an image, or a
   `color` card. `fit` is `contain` (letterbox) or `cover`. `speed` (0.5–8)
-  plays a video clip faster or slower, e.g. 3 to skim through typing. A clip's
+  plays a video clip faster or slower, e.g. 3 to skim through typing; a list
+  such as `[{"at": 1, "rate": 4}, {"at": 5, "rate": 1}]` changes it from
+  those source seconds on, sound included. A clip's
   `transition` (fade, fadeblack, wipeleft, slideup, circleopen, pixelize,
   zoomin, …) overlaps it with the clip before.
 - **Product frame**: `"frame": "window"` (or `{ "padding": 0.08, "radius":
@@ -211,9 +217,19 @@ vidcapture zoom demo.mp4 --from 12s --to 20s   # auto-zoom keyframes to paste
   there, boxed presets take a `radius` (a pill badge) and `marker` sweeps a
   stroke under the `**words**`. Texts at the top or
   bottom move clear of the bars by themselves.
-- **Audio**: files or built-in `sfx` at any `at`, with `volume`, `fade_in`,
-  `fade_out`, `loop`. `duck: true` lowers a layer (music) whenever any other
-  sound plays.
+- **Audio**: files or built-in `sfx` (`whoosh`, `swoosh-reverse`, `hit`,
+  `boom`, `riser`, `rise-short`, `click`, `pop`, `glitch`, `typing`, and
+  `beat`, a kick and hi-hat bed at a `bpm`) at any `at`, with `volume`,
+  `fade_in`, `fade_out`, `loop`. `duck: true` lowers a layer (music) whenever
+  any other sound plays. `"sfx": "auto"` on a text or effect adds the sound
+  that goes with it (pop, typing, glitch, whoosh; hit on zoom-punch, boom on
+  shake). Give the music its `bpm` and `first_beat` (from `vidcapture
+  beats`) and `"snap_to_beats": true` moves cuts and starts within a quarter
+  beat onto the beat; `--check` lists each move.
+- **Checks**: besides errors, `--check` warns about texts too short to read,
+  overlapping, outside the central 90% of the frame or running into a bar,
+  and, from one quick draw of the timeline, text with too little contrast
+  against the picture behind it and a flat first frame.
 - **Zoom**: keyframes measured from the clip's start, each easing (`smooth`,
   `linear`, `snap`) to a `scale` and `center`; or `"zoom": "auto"`.
   `{"auto": true, "fallback": "center-of-change"}` zooms slowly (1 → 1.15)
@@ -276,11 +292,12 @@ are in `vidcapture help`.
 vidcapture is built to be driven by an agent from a user's request ("record
 30 seconds and caption the intro"):
 
-- **`--json`** on `start`, `cut`, `label`, `render`, and `zoom` prints one result object on stdout:
+- **`--json`** on `start`, `cut`, `label`, `render`, `zoom` and `beats` prints one result object on stdout:
   `{"ok": true, "command": "cut", "output": "talk_cut.mp4", "outputs": ["talk_cut.mp4"], "warnings": []}`,
   or `{"ok": false, ..., "error": "..."}` with exit code 1. Usage errors exit 2.
   `outputs` lists every file written (a render with `--variants`, `--web`,
   `--gif`, `--webm` or `--poster` writes several); `output` is the first.
+  `zoom` and `beats` put their keyframes or tempo under `result`.
 - **Stop without a keyboard** — write `s` to `start`'s stdin, or on macOS and
   Linux send it `SIGINT`/`SIGTERM`. Either way ffmpeg finalizes a playable MP4
   and the result is printed.

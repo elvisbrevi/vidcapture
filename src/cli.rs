@@ -31,6 +31,8 @@ pub enum Command {
     Render(RenderArgs),
     /// Print zoom keyframes that follow the activity in a video
     Zoom(ZoomArgs),
+    /// Print a song's bpm and first beat, for an audio layer's `bpm` and `first_beat`
+    Beats(BeatsArgs),
     /// Show help with setup instructions
     Help,
 }
@@ -149,6 +151,12 @@ fn parse_size_arg(input: &str) -> Result<String, String> {
                 "'{input}' is not a size: use WxH with even sides from 16 to 7680, e.g. 1080x1920"
             )
         })
+}
+
+#[derive(Parser, Debug, Clone)]
+pub struct BeatsArgs {
+    /// Path to the music file
+    pub source: PathBuf,
 }
 
 #[derive(Parser, Debug, Clone)]

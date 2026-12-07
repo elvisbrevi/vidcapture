@@ -39,6 +39,8 @@ pub struct TimelineSpec {
     pub audio: Vec<AudioSpec>,
     #[serde(default)]
     pub effects: Vec<EffectSpec>,
+    #[serde(default)]
+    pub snap_to_beats: bool,
 }
 
 /// A time value: a timespec string (`"1.5s"`, `"00:01:02"`) or a number of
@@ -107,9 +109,24 @@ pub struct ClipSpec {
     pub zoom: Option<ZoomSpec>,
     pub transition: Option<TransitionSpec>,
     pub volume: Option<f64>,
-    pub speed: Option<f64>,
+    pub speed: Option<SpeedSpec>,
     pub cursor: Option<String>,
     pub input_offset: Option<f64>,
+}
+
+/// One rate, or a ramp of rates from source times.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum SpeedSpec {
+    One(f64),
+    Ramp(Vec<RampSpec>),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RampSpec {
+    pub at: TimeSpec,
+    pub rate: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -165,6 +182,7 @@ pub struct TextSpec {
     pub radius: Option<f64>,
     pub offset: Option<[f64; 2]>,
     pub exit: Option<String>,
+    pub sfx: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -228,6 +246,8 @@ pub struct AudioSpec {
     pub looped: bool,
     #[serde(default)]
     pub duck: bool,
+    pub bpm: Option<f64>,
+    pub first_beat: Option<TimeSpec>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -246,6 +266,7 @@ pub struct EffectSpec {
     pub lut: Option<PathBuf>,
     pub rect: Option<[f64; 4]>,
     pub radius: Option<f64>,
+    pub sfx: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -271,6 +292,9 @@ pub struct Timeline {
     pub bars: Vec<Bar>,
     pub audio: Vec<AudioLayer>,
     pub effects: Vec<Effect>,
+    /// What `snap_to_beats` moved: the field's path, and its time before
+    /// and after.
+    pub snapped: Vec<(String, Duration, Duration)>,
 }
 
 impl Timeline {
@@ -382,9 +406,10 @@ pub struct Clip {
     /// How this clip joins the one before it. Never set on the first clip.
     pub transition: Option<Transition>,
     pub volume: f64,
-    /// Playback rate of a video clip: 2 plays its source range in half the
-    /// time. `length` is already the rendered length.
-    pub speed: f64,
+    /// Playback rates of a video clip as `(source seconds from the clip's
+    /// start, rate)`, the first at 0: 2 plays that stretch in half the time.
+    /// `length` is already the rendered length.
+    pub speed: Vec<(f64, f64)>,
     /// The `start --log-input` log beside a video source, if there is one.
     pub pointer: Option<Pointer>,
 }
@@ -605,6 +630,9 @@ pub struct AudioLayer {
     pub fade_out: Duration,
     /// Lower this layer whenever any non-ducked sound plays.
     pub duck: bool,
+    /// Its beat: when one falls on the timeline (seconds, maybe before 0)
+    /// and seconds between beats. From `bpm`, and always on `beat`.
+    pub beats: Option<(f64, f64)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -624,18 +652,32 @@ pub enum Sfx {
     Boom,
     Riser,
     Click,
+    SwooshReverse,
+    Glitch,
+    Pop,
+    Typing,
+    RiseShort,
+    Beat,
 }
 
 impl Sfx {
-    /// The length a sound effect plays for when the timeline gives none.
-    pub fn natural_length(self) -> Duration {
-        Duration::from_millis(match self {
+    /// The length a sound effect plays for when the timeline gives none;
+    /// `None` plays to the end of the video.
+    pub fn natural_length(self) -> Option<Duration> {
+        let ms = match self {
             Sfx::Whoosh => 700,
             Sfx::Hit => 800,
             Sfx::Boom => 1800,
             Sfx::Riser => 2000,
             Sfx::Click => 80,
-        })
+            Sfx::SwooshReverse => 700,
+            Sfx::Glitch => 350,
+            Sfx::Pop => 150,
+            Sfx::Typing => 1200,
+            Sfx::RiseShort => 800,
+            Sfx::Beat => return None,
+        };
+        Some(Duration::from_millis(ms))
     }
 }
 
@@ -753,6 +795,12 @@ pub const SFX: &[(&str, Sfx)] = &[
     ("boom", Sfx::Boom),
     ("riser", Sfx::Riser),
     ("click", Sfx::Click),
+    ("swoosh-reverse", Sfx::SwooshReverse),
+    ("glitch", Sfx::Glitch),
+    ("pop", Sfx::Pop),
+    ("typing", Sfx::Typing),
+    ("rise-short", Sfx::RiseShort),
+    ("beat", Sfx::Beat),
 ];
 
 pub const EFFECTS: &[(&str, EffectKind)] = &[
@@ -816,6 +864,8 @@ const READ_PER_WORD: f64 = 0.3;
 /// buttons and captions.
 const FEED_UI_HEIGHT: f64 = 0.2;
 /// `atempo` takes 0.5 to 100 in one filter.
+/// Fraction of the frame on each side outside the safe zone.
+const SAFE_MARGIN: f64 = 0.05;
 const MIN_SPEED: f64 = 0.5;
 const MAX_SPEED: f64 = 8.0;
 const MAX_TIME: Duration = Duration::from_secs(24 * 3600);
@@ -892,6 +942,7 @@ pub fn resolve(
     probe: &dyn Fn(&Path) -> Result<MediaInfo, String>,
 ) -> Result<Timeline, Vec<Issue>> {
     let mut issues = Vec::new();
+    let snap = spec.snap_to_beats;
 
     if spec.clips.is_empty() {
         issues.push(Issue::new(
@@ -1082,6 +1133,7 @@ pub fn resolve(
             bars: vec![],
             audio: vec![],
             effects: vec![],
+            snapped: vec![],
         };
         let spans = t.spans().iter().map(|s| (s.0, s.1)).collect();
         (t.duration(), Some(spans))
@@ -1095,9 +1147,32 @@ pub fn resolve(
     };
 
     let (mut texts, mut text_paths) = (Vec::new(), Vec::new());
-    for (i, t) in spec.text.into_iter().enumerate() {
+    let mut cues = Vec::new();
+    for (i, mut t) in spec.text.into_iter().enumerate() {
         let path = format!("text[{}]", i);
+        let sound = t.sfx.take();
         if let Some(t) = resolve_text(t, &path, &clock, &mut issues) {
+            if let Some(name) = sound {
+                let auto = match t.animate {
+                    Animate::Pop => Some(Sfx::Pop),
+                    Animate::Typewriter => Some(Sfx::Typing),
+                    Animate::Glitch => Some(Sfx::Glitch),
+                    Animate::SlideUp | Animate::SlideLeft => Some(Sfx::Whoosh),
+                    _ => None,
+                };
+                let chars = if t.highlight.is_some() || t.marker.is_some() {
+                    t.text.replace("**", "")
+                } else {
+                    t.text.clone()
+                };
+                // Typing lasts as long as the letters take to appear.
+                let typing =
+                    typing_step(t.length, chars.chars().count()) * chars.chars().count() as u32;
+                cues.extend(
+                    cue(&name, auto, t.start, typing, &path, duration, &mut issues)
+                        .map(|c| (format!("{}.sfx", path), c)),
+                );
+            }
             let family = t
                 .font
                 .as_deref()
@@ -1256,8 +1331,9 @@ pub fn resolve(
     }
 
     let mut effects = Vec::new();
-    for (i, e) in spec.effects.into_iter().enumerate() {
+    for (i, mut e) in spec.effects.into_iter().enumerate() {
         let path = format!("effects[{}]", i);
+        let sound = e.sfx.take();
         let kind = lookup(
             EFFECTS,
             &e.kind,
@@ -1372,6 +1448,18 @@ pub fn resolve(
                 "Shorten them, or lengthen the effect.",
             ));
         }
+        if let Some(name) = sound {
+            let auto = match kind {
+                EffectKind::Glitch => Some(Sfx::Glitch),
+                EffectKind::ZoomPunch => Some(Sfx::Hit),
+                EffectKind::Shake => Some(Sfx::Boom),
+                _ => None,
+            };
+            cues.extend(
+                cue(&name, auto, start, length, &path, duration, &mut issues)
+                    .map(|c| (format!("{}.sfx", path), c)),
+            );
+        }
         if issues.len() == before {
             effects.push(Effect {
                 kind,
@@ -1387,10 +1475,25 @@ pub fn resolve(
         }
     }
 
+    let mut audio_paths: Vec<String> = (0..audio.len()).map(|i| format!("audio[{}]", i)).collect();
+    for (path, layer) in cues {
+        audio_paths.push(path);
+        audio.push(layer);
+    }
+    let grid = audio.iter().find_map(|a| a.beats);
+    if snap && grid.is_none() {
+        issues.push(Issue::new(
+            "no_beat_grid",
+            "snap_to_beats",
+            "snap_to_beats needs a beat to snap to.",
+            "Give the music layer a `bpm` and `first_beat` (`vidcapture beats music.mp3` prints them), or add the `beat` sound.",
+        ));
+    }
+
     if !issues.is_empty() {
         return Err(issues);
     }
-    Ok(Timeline {
+    let mut timeline = Timeline {
         width,
         height,
         fps,
@@ -1404,7 +1507,174 @@ pub fn resolve(
         bars,
         audio,
         effects,
-    })
+        snapped: vec![],
+    };
+    if let Some(grid) = grid.filter(|_| snap) {
+        snap_to_beats(&mut timeline, grid, &audio_paths);
+    }
+    Ok(timeline)
+}
+
+/// The beat of `grid` (a beat's time, seconds between beats) within a
+/// quarter beat of `t`, unless `t` is on it already.
+fn nearest_beat(grid: (f64, f64), t: Duration) -> Option<Duration> {
+    let (origin, period) = grid;
+    let t = t.as_secs_f64();
+    let beat = origin + ((t - origin) / period).round() * period;
+    ((beat - t).abs() <= period / 4.0 && (beat - t).abs() > 0.0005 && beat >= 0.0)
+        .then(|| Duration::from_secs_f64(beat))
+}
+
+/// Move cuts, then the starts of texts, effects and sound effects, onto the
+/// nearest beat. A cut moves by changing the length of the clip before it
+/// (a video clip only gets shorter, as its source may end): what starts
+/// after the cut moves with it, and what ends at or after it stretches,
+/// except sounds and the layer that gives the beat. A text or effect keeps
+/// its end; a sound effect its length, and a riser or reversed swoosh lands
+/// its end on the beat.
+fn snap_to_beats(t: &mut Timeline, grid: (f64, f64), audio_paths: &[String]) {
+    let grid_layer = t.audio.iter().position(|a| a.beats.is_some());
+    // Beds and songs that played to the end keep playing to the new end.
+    let old_end = t.duration();
+    let to_end: Vec<bool> = t
+        .audio
+        .iter()
+        .map(|a| {
+            a.at + a.length == old_end
+                && matches!(
+                    a.input,
+                    AudioInput::File { .. } | AudioInput::Sfx(Sfx::Beat)
+                )
+        })
+        .collect();
+    for i in 0..t.clips.len().saturating_sub(1) {
+        let cut = t.spans()[i].1;
+        let Some(beat) = nearest_beat(grid, cut) else {
+            continue;
+        };
+        let clip = &t.clips[i];
+        let transitions = clip.transition.map_or(Duration::ZERO, |x| x.length)
+            + t.clips[i + 1]
+                .transition
+                .map_or(Duration::ZERO, |x| x.length);
+        let length = (clip.length + beat).saturating_sub(cut);
+        if (beat > cut && matches!(clip.input, ClipInput::Video { .. })) || length <= transitions {
+            continue;
+        }
+        t.clips[i].length = length;
+        // Anything from the earlier of the old cut and the beat on moves
+        // with the cut, so nothing is left between them squeezed to nothing.
+        let from = cut.min(beat);
+        let moved = |start: &mut Duration, len: &mut Duration, stretch: bool| {
+            if *start >= from {
+                *start = (*start + beat).saturating_sub(cut);
+            } else if stretch && *start + *len >= cut {
+                *len = (*len + beat).saturating_sub(cut);
+            }
+        };
+        for x in &mut t.texts {
+            moved(&mut x.start, &mut x.length, true);
+        }
+        for x in &mut t.bars {
+            moved(&mut x.start, &mut x.length, true);
+        }
+        for x in &mut t.effects {
+            moved(&mut x.start, &mut x.length, true);
+        }
+        for (k, x) in t.audio.iter_mut().enumerate() {
+            if Some(k) != grid_layer {
+                moved(&mut x.at, &mut x.length, false);
+            }
+        }
+        t.snapped.push((format!("clips[{}].end", i), cut, beat));
+    }
+
+    let end = t.duration();
+    for (x, _) in t.audio.iter_mut().zip(&to_end).filter(|(_, e)| **e) {
+        x.length = end.saturating_sub(x.at);
+    }
+    let snap = |path: String,
+                start: &mut Duration,
+                len: &mut Duration,
+                keep_end: bool,
+                snapped: &mut Vec<_>| {
+        let old_end = *start + *len;
+        if let Some(beat) =
+            nearest_beat(grid, *start).filter(|b| *b < end && (!keep_end || *b < old_end))
+        {
+            snapped.push((path, *start, beat));
+            *start = beat;
+            if keep_end {
+                *len = old_end - beat;
+            }
+        }
+        *len = (*len).min(end.saturating_sub(*start));
+    };
+    for (k, x) in t.texts.iter_mut().enumerate() {
+        snap(
+            format!("text[{}].from", k),
+            &mut x.start,
+            &mut x.length,
+            true,
+            &mut t.snapped,
+        );
+    }
+    for (k, x) in t.effects.iter_mut().enumerate() {
+        snap(
+            format!("effects[{}].from", k),
+            &mut x.start,
+            &mut x.length,
+            true,
+            &mut t.snapped,
+        );
+    }
+    for (k, x) in t.audio.iter_mut().enumerate() {
+        let path = format!("{}.at", audio_paths[k]);
+        let builds = matches!(
+            x.input,
+            AudioInput::Sfx(Sfx::Riser | Sfx::RiseShort | Sfx::SwooshReverse)
+        );
+        if Some(k) == grid_layer || !matches!(x.input, AudioInput::Sfx(_)) {
+            x.length = x.length.min(end.saturating_sub(x.at));
+        } else if builds {
+            // A riser lands on the beat: its end moves there.
+            let landing = nearest_beat(grid, x.at + x.length)
+                .filter(|b| *b <= end && *b >= x.length)
+                .map(|b| b - x.length);
+            if let Some(at) = landing {
+                t.snapped.push((path, x.at, at));
+                x.at = at;
+            }
+            x.length = x.length.min(end.saturating_sub(x.at));
+        } else if let Some(&(_, _, to)) = audio_paths[k]
+            .strip_suffix(".sfx")
+            .and_then(|owner| t.snapped.iter().find(|m| m.0 == format!("{owner}.from")))
+        {
+            // A text's or effect's own sound goes where it went.
+            t.snapped.push((path, x.at, to));
+            x.at = to;
+            x.length = x.length.min(end.saturating_sub(x.at));
+        } else if audio_paths[k].ends_with(".sfx") {
+            x.length = x.length.min(end.saturating_sub(x.at));
+        } else {
+            snap(path, &mut x.at, &mut x.length, false, &mut t.snapped);
+        }
+    }
+    for x in &mut t.bars {
+        x.length = x.length.min(end.saturating_sub(x.start));
+    }
+    // Shorter windows keep their fades inside them.
+    for x in &mut t.audio {
+        x.fade_in = x.fade_in.min(x.length);
+        x.fade_out = x.fade_out.min(x.length);
+    }
+    for x in &mut t.effects {
+        let fades = x.fade_in + x.fade_out;
+        if fades > x.length {
+            let k = x.length.as_secs_f64() / fades.as_secs_f64();
+            (x.fade_in, x.fade_out) = (x.fade_in.mul_f64(k), x.fade_out.mul_f64(k));
+        }
+    }
 }
 
 /// A window frame, or `None` for `"none"`.
@@ -1629,7 +1899,37 @@ pub fn warnings(t: &Timeline) -> Vec<Issue> {
                 "Use position \"center\" or \"top\".",
             ));
         }
+        let ([x0, y0, x1, y1], measured) = crate::compose::text_box(text, t);
+        let (w, h) = (t.width as f64, t.height as f64);
+        if y0 < SAFE_MARGIN * h
+            || y1 > (1.0 - SAFE_MARGIN) * h
+            || (measured && (x0 < SAFE_MARGIN * w || x1 > (1.0 - SAFE_MARGIN) * w))
+        {
+            found.push(Issue::new(
+                "outside_safe_zone",
+                &path,
+                "Part of the text is outside the central 90% of the frame, which feeds and TVs may crop.",
+                "Move it in with `position` or `offset`, or make it smaller.",
+            ));
+        }
         let end = text.start + text.length;
+        let on_bar = t.bars.iter().any(|b| {
+            let bh = b.height as f64;
+            let (top, bottom) = match b.position {
+                BarPosition::Top => (0.0, bh),
+                BarPosition::Center => ((h - bh) / 2.0, (h + bh) / 2.0),
+                BarPosition::Bottom => (h - bh, h),
+            };
+            b.start < end && text.start < b.start + b.length && y0 < bottom && top < y1
+        });
+        if text.bar.is_none() && on_bar {
+            found.push(Issue::new(
+                "text_on_bar",
+                &path,
+                "The text runs into a bar shown at the same time.",
+                "Move it with `position` or `offset`, or set position bar-top or bar-bottom to put it in the bar.",
+            ));
+        }
         if let Some(j) = t.texts[..i].iter().position(|o| {
             o.align.unwrap_or(o.preset.align()) == align
                 && o.preset.margin_y() == text.preset.margin_y()
@@ -1806,31 +2106,12 @@ fn resolve_clip(
         return None;
     }
 
-    let speed = clip.speed.unwrap_or(1.0);
-    if !(MIN_SPEED..=MAX_SPEED).contains(&speed) {
-        issues.push(Issue::new(
-            "invalid_speed",
-            format!("{}.speed", path),
-            format!("Speed {} is out of range.", speed),
-            format!(
-                "Use {} to {}; 1 is unchanged, 3 skims through typing.",
-                MIN_SPEED, MAX_SPEED
-            ),
-        ));
-    } else if speed != 1.0 && !matches!(input, ClipInput::Video { .. }) {
-        issues.push(Issue::new(
-            "speed_needs_video",
-            format!("{}.speed", path),
-            "Only a video clip has a speed.",
-            "Remove `speed`, or change the `length` of this clip.",
-        ));
-    }
-    let length =
-        if matches!(input, ClipInput::Video { .. }) && (MIN_SPEED..=MAX_SPEED).contains(&speed) {
-            length.div_f64(speed)
-        } else {
-            length
-        };
+    let speed = resolve_speed(clip.speed, &input, length, path, issues);
+    let length = if speed == [(0.0, 1.0)] {
+        length
+    } else {
+        Duration::from_secs_f64(output_time(&speed, length.as_secs_f64()))
+    };
 
     let fit = match clip.fit.as_deref().unwrap_or("contain") {
         "contain" => Fit::Contain,
@@ -1957,6 +2238,112 @@ fn resolve_clip(
         speed,
         pointer,
     })
+}
+
+/// A clip's `speed`: one rate, or a ramp of `{at, rate}` in source seconds
+/// from the clip's `from`, played at 1 before its first `at`.
+fn resolve_speed(
+    spec: Option<SpeedSpec>,
+    input: &ClipInput,
+    source_length: Duration,
+    path: &str,
+    issues: &mut Vec<Issue>,
+) -> Vec<(f64, f64)> {
+    let path = format!("{}.speed", path);
+    let before = issues.len();
+    let rate_ok = |rate: f64, at: &str, issues: &mut Vec<Issue>| {
+        if !(MIN_SPEED..=MAX_SPEED).contains(&rate) {
+            issues.push(Issue::new(
+                "invalid_speed",
+                at,
+                format!("Speed {} is out of range.", rate),
+                format!(
+                    "Use {} to {}; 1 is unchanged, 3 skims through typing.",
+                    MIN_SPEED, MAX_SPEED
+                ),
+            ));
+        }
+    };
+    let mut speed = vec![(0.0, 1.0)];
+    match spec {
+        None => {}
+        Some(SpeedSpec::One(rate)) => {
+            rate_ok(rate, &path, issues);
+            speed = vec![(0.0, rate)];
+        }
+        Some(SpeedSpec::Ramp(ramp)) => {
+            if ramp.is_empty() {
+                issues.push(Issue::new(
+                    "invalid_speed_ramp",
+                    &path,
+                    "The speed ramp is empty.",
+                    "E.g. [{\"at\": 0, \"rate\": 3}, {\"at\": 1.5, \"rate\": 1}], `at` in seconds of the source from `from`.",
+                ));
+            }
+            for (j, step) in ramp.into_iter().enumerate() {
+                let at_path = format!("{}[{}].at", path, j);
+                rate_ok(step.rate, &format!("{}[{}].rate", path, j), issues);
+                let Some(at) = time(Some(&step.at), &at_path, issues) else {
+                    continue;
+                };
+                let at = at.as_secs_f64();
+                let last = speed.last().expect("speed starts with one step").0;
+                if (j > 0 && at <= last) || at >= source_length.as_secs_f64() {
+                    issues.push(Issue::new(
+                        "invalid_speed_ramp",
+                        at_path,
+                        format!("A speed change at {}s does not fit.", at),
+                        "Each `at` comes after the one before and inside the clip, in seconds of the source from `from`.",
+                    ));
+                } else if at == 0.0 {
+                    speed[0].1 = step.rate;
+                } else {
+                    speed.push((at, step.rate));
+                }
+            }
+        }
+    }
+    if issues.len() > before {
+        return vec![(0.0, 1.0)];
+    }
+    if speed.iter().any(|s| s.1 != 1.0) && !matches!(input, ClipInput::Video { .. }) {
+        issues.push(Issue::new(
+            "speed_needs_video",
+            path,
+            "Only a video clip has a speed.",
+            "Remove `speed`, or change the `length` of this clip.",
+        ));
+        return vec![(0.0, 1.0)];
+    }
+    speed
+}
+
+/// Seconds of a clip's source (from its `from`) to seconds of the clip as
+/// rendered, through its speed steps.
+pub fn output_time(speed: &[(f64, f64)], source: f64) -> f64 {
+    let mut out = 0.0;
+    for (k, &(at, rate)) in speed.iter().enumerate() {
+        let end = speed.get(k + 1).map_or(f64::INFINITY, |s| s.0);
+        if source <= end {
+            return out + (source - at) / rate;
+        }
+        out += (end - at) / rate;
+    }
+    out
+}
+
+/// The inverse of [`output_time`].
+pub fn source_time(speed: &[(f64, f64)], output: f64) -> f64 {
+    let mut out = 0.0;
+    for (k, &(at, rate)) in speed.iter().enumerate() {
+        let end = speed.get(k + 1).map_or(f64::INFINITY, |s| s.0);
+        let next = out + (end - at) / rate;
+        if output <= next {
+            return at + (output - out) * rate;
+        }
+        out = next;
+    }
+    output
 }
 
 /// Read the input log beside a video source, and the clip's `cursor` and
@@ -2489,7 +2876,11 @@ fn resolve_audio(
                 "sound effect",
                 issues,
             )?;
-            let natural = (to.is_none() && length.is_none()).then(|| sfx.natural_length());
+            let natural = if to.is_none() && length.is_none() {
+                sfx.natural_length()
+            } else {
+                None
+            };
             (AudioInput::Sfx(sfx), natural)
         }
         (Some(source), None) => {
@@ -2567,6 +2958,39 @@ fn resolve_audio(
             "Check `from`, `to`, and `length`.",
         ));
     }
+    let first_beat = time(
+        a.first_beat.as_ref(),
+        &format!("{}.first_beat", path),
+        issues,
+    );
+    let beats = match (&input, a.bpm, first_beat) {
+        (_, Some(bpm), _) if !(40.0..=240.0).contains(&bpm) => {
+            issues.push(Issue::new(
+                "invalid_bpm",
+                format!("{}.bpm", path),
+                format!("bpm {} is out of range.", bpm),
+                "40 to 240; `vidcapture beats music.mp3` measures a song's.",
+            ));
+            None
+        }
+        (AudioInput::Sfx(Sfx::Beat), bpm, None) => {
+            Some((at.as_secs_f64(), 60.0 / bpm.unwrap_or(120.0)))
+        }
+        (AudioInput::File { start, .. }, Some(bpm), first) => Some((
+            at.as_secs_f64() + first.unwrap_or_default().as_secs_f64() - start.as_secs_f64(),
+            60.0 / bpm,
+        )),
+        (_, None, None) => None,
+        _ => {
+            issues.push(Issue::new(
+                "invalid_bpm",
+                path,
+                "`bpm` goes on a music file or the `beat` sound, and `first_beat` on a music file with a `bpm`.",
+                "`vidcapture beats music.mp3` prints both for a song.",
+            ));
+            None
+        }
+    };
     if issues.len() > before {
         return None;
     }
@@ -2578,6 +3002,57 @@ fn resolve_audio(
         fade_in: fade_in.min(length),
         fade_out: fade_out.min(length),
         duck: a.duck,
+        beats,
+    })
+}
+
+/// Typewriter: the time between letters for `count` letters in `length`.
+pub fn typing_step(length: Duration, count: usize) -> Duration {
+    Duration::from_millis((length.as_millis() as u64 * 6 / 10 / count.max(1) as u64).clamp(1, 60))
+}
+
+/// The sound a text's or effect's `sfx` adds at `start`: a built-in sound,
+/// or with `auto` the one that goes with its animation. Typing plays for
+/// `typing`; the others for their own length, cut at the end of the video.
+fn cue(
+    name: &str,
+    auto: Option<Sfx>,
+    start: Duration,
+    typing: Duration,
+    path: &str,
+    duration: Duration,
+    issues: &mut Vec<Issue>,
+) -> Option<AudioLayer> {
+    let path = format!("{}.sfx", path);
+    let sfx = if name == "auto" {
+        let Some(sfx) = auto else {
+            issues.push(Issue::new(
+                "no_auto_sfx",
+                path,
+                "No sound goes with this animation or effect automatically.",
+                "auto covers pop, typewriter, glitch and slide-* texts and glitch, zoom-punch and shake effects; name a sound instead, e.g. \"sfx\": \"whoosh\".",
+            ));
+            return None;
+        };
+        sfx
+    } else {
+        lookup(SFX, name, &path, "invalid_sfx", "sound effect", issues)?
+    };
+    let natural = if sfx == Sfx::Typing {
+        Some(typing)
+    } else {
+        sfx.natural_length()
+    };
+    let room = duration.saturating_sub(start);
+    Some(AudioLayer {
+        input: AudioInput::Sfx(sfx),
+        at: start,
+        length: natural.map_or(room, |n| n.min(room)),
+        volume: 1.0,
+        fade_in: Duration::ZERO,
+        fade_out: Duration::ZERO,
+        duck: false,
+        beats: (sfx == Sfx::Beat).then_some((start.as_secs_f64(), 0.5)),
     })
 }
 
@@ -2841,6 +3316,104 @@ mod tests {
 
     fn resolve_str(json: &str) -> Result<Timeline, Vec<Issue>> {
         resolve(parse(json).map_err(|i| vec![i])?, Path::new("."), &no_probe)
+    }
+
+    #[test]
+    fn texts_and_effects_cue_their_sound() {
+        let t = resolve_str(
+            r##"{"clips":[{"color":"#000000","length":4}],
+            "text":[{"text":"abcd","from":1,"length":2,"animate":"typewriter","sfx":"auto"},
+                    {"text":"x","from":0.5,"length":1,"sfx":"boom"}],
+            "effects":[{"type":"zoom-punch","from":3.5,"length":0.3,"sfx":"auto"}],
+            "audio":[{"sfx":"beat","bpm":96}]}"##,
+        )
+        .unwrap();
+        let sounds: Vec<_> = t
+            .audio
+            .iter()
+            .map(|a| (a.input.clone(), a.at.as_millis(), a.length.as_millis()))
+            .collect();
+        assert_eq!(
+            sounds,
+            vec![
+                (AudioInput::Sfx(Sfx::Beat), 0, 4000),
+                // 4 letters 60ms apart.
+                (AudioInput::Sfx(Sfx::Typing), 1000, 240),
+                (AudioInput::Sfx(Sfx::Boom), 500, 1800),
+                // Cut at the end of the video.
+                (AudioInput::Sfx(Sfx::Hit), 3500, 500),
+            ]
+        );
+        assert_eq!(t.audio[0].beats, Some((0.0, 0.625)));
+        assert_eq!(
+            codes(
+                r##"{"clips":[{"color":"#000000","length":4}],
+                "text":[{"text":"a","animate":"fade","sfx":"auto"},{"text":"b","sfx":"bang"}],
+                "audio":[{"sfx":"hit","bpm":120},{"sfx":"beat","bpm":300}]}"##
+            ),
+            vec!["no_auto_sfx", "invalid_sfx", "invalid_bpm", "invalid_bpm"]
+        );
+    }
+
+    #[test]
+    fn snapping_keeps_short_items_beds_and_cues_whole() {
+        // 120 bpm. Cut a moves 2.05s -> 2s, cut b 3.4s -> 3.5s: the video
+        // grows from 4.45s to 4.5s.
+        let t = resolve_str(r##"{"snap_to_beats":true,
+            "clips":[{"id":"a","color":"#000000","length":2.05},{"color":"#ffffff","length":1.4},{"color":"#000000","length":1}],
+            "text":[{"text":"x","from":"a.end-0.03","to":"a.end"},
+                    {"text":"y","from":1.4,"length":0.05,"sfx":"pop"}],
+            "audio":[{"sfx":"beat"}]}"##)
+        .unwrap();
+        assert_eq!(t.duration().as_millis(), 4500);
+        // Moved with the cut instead of squeezed to nothing.
+        let x = &t.texts[0];
+        assert_eq!((x.start.as_millis(), x.length.as_millis()), (1970, 30));
+        // The bed still plays to the end.
+        assert_eq!(t.audio[0].length.as_millis(), 4500);
+        // The beat at 1.5s is past the text's end: neither it nor its pop move.
+        assert_eq!(t.texts[1].start.as_millis(), 1400);
+        assert_eq!(t.audio[1].at.as_millis(), 1400);
+    }
+
+    #[test]
+    fn snap_to_beats_moves_cuts_and_starts_onto_the_beat() {
+        // 120 bpm: a beat every 0.5s.
+        let t = resolve_str(r##"{"snap_to_beats":true,
+            "clips":[{"id":"a","color":"#000000","length":1.9},{"color":"#ffffff","length":2}],
+            "text":[{"text":"hi","from":"a.end+0.12","to":"end"},{"text":"far","from":0.25,"length":1}],
+            "effects":[{"type":"flash","from":0.6,"length":0.3}],
+            "audio":[{"sfx":"beat"},{"sfx":"hit","at":1.05},{"sfx":"riser","at":0.3,"length":0.6}]}"##)
+        .unwrap();
+        let moves: Vec<_> = t
+            .snapped
+            .iter()
+            .map(|(p, a, b)| (p.as_str(), a.as_millis(), b.as_millis()))
+            .collect();
+        assert_eq!(
+            moves,
+            vec![
+                // A color card grows to the beat; what follows moves with it.
+                ("clips[0].end", 1900, 2000),
+                ("text[0].from", 2120, 2000),
+                ("effects[0].from", 600, 500),
+                ("audio[1].at", 1050, 1000),
+                // A riser's end lands on the beat at 1s.
+                ("audio[2].at", 300, 400),
+            ]
+        );
+        assert_eq!(t.clips[0].length, Duration::from_secs(2));
+        // Half a beat from either beat, so it stays where it was.
+        assert_eq!(
+            (t.texts[1].start.as_millis(), t.texts[1].length.as_millis()),
+            (250, 1000)
+        );
+        assert_eq!(t.texts[0].length, Duration::from_secs(2));
+        assert_eq!(t.effects[0].length.as_millis(), 400);
+        assert_eq!(
+            codes(r##"{"snap_to_beats":true,"clips":[{"color":"#000000","length":1}]}"##),
+            vec!["no_beat_grid"]
+        );
     }
 
     fn codes(json: &str) -> Vec<&'static str> {
@@ -3130,7 +3703,7 @@ mod tests {
     fn a_sound_effect_plays_for_the_length_asked() {
         let t = resolve_str(r##"{"clips":[{"color":"#000000","length":6}],"audio":[{"sfx":"riser","length":4},{"sfx":"boom"}]}"##).unwrap();
         assert_eq!(t.audio[0].length, Duration::from_secs(4));
-        assert_eq!(t.audio[1].length, Sfx::Boom.natural_length());
+        assert_eq!(t.audio[1].length, Sfx::Boom.natural_length().unwrap());
     }
 
     #[test]
@@ -3236,7 +3809,28 @@ mod tests {
         let json = r##"{"clips":[{"source":"typing.mp4","from":2,"to":8,"speed":3}]}"##;
         let t = resolve(parse(json).unwrap(), &dir, &probe).unwrap();
         assert_eq!(t.clips[0].length, Duration::from_secs(2));
-        assert_eq!(t.clips[0].speed, 3.0);
+        assert_eq!(t.clips[0].speed, [(0.0, 3.0)]);
+        // 3x over the first 3s of source (1s out), then 1x for 3s.
+        let json = r##"{"clips":[{"source":"typing.mp4","from":2,"to":8,"speed":[{"at":0,"rate":3},{"at":"3s","rate":1}]}]}"##;
+        let t = resolve(parse(json).unwrap(), &dir, &probe).unwrap();
+        assert_eq!(t.clips[0].length, Duration::from_secs(4));
+        assert_eq!(t.clips[0].speed, [(0.0, 3.0), (3.0, 1.0)]);
+        // Before the first `at` the clip plays at 1.
+        let json =
+            r##"{"clips":[{"source":"typing.mp4","from":2,"to":8,"speed":[{"at":2,"rate":4}]}]}"##;
+        let t = resolve(parse(json).unwrap(), &dir, &probe).unwrap();
+        assert_eq!(t.clips[0].length, Duration::from_secs(3));
+        let json = r##"{"clips":[{"source":"typing.mp4","from":2,"to":8,"speed":[{"at":2,"rate":4},{"at":1,"rate":1},{"at":7,"rate":1},{"at":3,"rate":9}]}]}"##;
+        let issues = resolve(parse(json).unwrap(), &dir, &probe).unwrap_err();
+        let codes: Vec<_> = issues.iter().map(|i| (i.code, i.path.as_str())).collect();
+        assert_eq!(
+            codes,
+            vec![
+                ("invalid_speed_ramp", "clips[0].speed[1].at"),
+                ("invalid_speed_ramp", "clips[0].speed[2].at"),
+                ("invalid_speed", "clips[0].speed[3].rate"),
+            ]
+        );
         let json = r##"{"clips":[{"source":"typing.mp4","speed":1e-19}]}"##;
         let issues = resolve(parse(json).unwrap(), &dir, &probe).unwrap_err();
         assert_eq!(issues[0].code, "invalid_speed");
@@ -3258,6 +3852,23 @@ mod tests {
             .into_iter()
             .map(|i| (i.code, i.path))
             .collect()
+    }
+
+    #[test]
+    fn warnings_flag_texts_cropped_or_on_a_bar() {
+        assert_eq!(
+            warning_codes(
+                r##"{"clips":[{"color":"#000000","length":6}],
+                     "bars":[{"position":"center","height":100,"from":3}],
+                     "text":[{"text":"Top","from":0,"length":2,"position":"top","offset":[0,-0.06],"animate":"none"},
+                             {"text":"Band","from":2,"length":2,"position":"center"},
+                             {"text":"Inside","from":4,"length":2,"position":"bottom"}]}"##
+            ),
+            vec![
+                ("outside_safe_zone", "text[0]".to_string()),
+                ("text_on_bar", "text[1]".to_string())
+            ]
+        );
     }
 
     #[test]
@@ -3410,6 +4021,7 @@ mod tests {
             "bars",
             "audio",
             "effects",
+            "snap_to_beats",
         ] {
             assert!(
                 schema["properties"].get(field).is_some(),
