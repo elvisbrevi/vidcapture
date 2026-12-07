@@ -937,15 +937,7 @@ pub fn resolve(
                 "Rename one: the fonts are loaded from one folder.",
             ));
         } else {
-            match crate::font::Font::load(&file) {
-                Ok(face) => faces.push(face),
-                Err(e) => issues.push(Issue::new(
-                    "invalid_font_file",
-                    format!("fonts[{}]", i),
-                    format!("Could not read {}: {}.", file.display(), e),
-                    "Use a TrueType or OpenType font file.",
-                )),
-            }
+            faces.extend(crate::font::Font::load(&file));
             fonts.push(file);
         }
     }
@@ -1007,7 +999,7 @@ pub fn resolve(
                 issues.push(Issue::new(
                     "needs_font_file",
                     path,
-                    format!("radius, marker, chars-up and ticker measure the text, and no file in `fonts` is the family '{}'.", family),
+                    format!("radius, marker, chars-up and ticker measure the text, and no file in `fonts` that vidcapture can read is the family '{}'.", family),
                     "Add the font's .ttf or .otf to the timeline's `fonts` and name its family in `font`.",
                 ));
             }

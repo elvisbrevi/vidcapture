@@ -1156,6 +1156,14 @@ fn rounded_rect(w: f64, h: f64, r: f64) -> String {
 fn text_events(text: &Text, t: &Timeline) -> Vec<(Duration, Duration, u8, String)> {
     let (w, h) = (t.width as f64, t.height as f64);
     let s = style(text.preset);
+    // A marker on a boxed preset needs the box as a shape: the style's box
+    // is part of the text and would cover it.
+    let text = &Text {
+        radius: text
+            .radius
+            .or((text.marker.is_some() && s.boxed).then_some(0.0)),
+        ..text.clone()
+    };
     let align = text.align.unwrap_or(s.align);
     let size = text.size.map_or(s.size * h, f64::from);
     let dx = text.offset.0 * w;
@@ -1201,8 +1209,19 @@ fn text_events(text: &Text, t: &Timeline) -> Vec<(Duration, Duration, u8, String
             .collect();
     }
 
+    // The ticker moves everything from just off the right edge to just off
+    // the left one, all lines by the same distance.
+    let widest = chars
+        .split(|c| c.0 == '\n')
+        .map(measure)
+        .fold(0.0, f64::max);
+    let from = ax - col * widest;
+    let ticker = (text.animate == Animate::Ticker).then_some((w - from, -widest - from));
     // Spaced lines enter one after another and leave together.
-    let stagger = (text.length / 4 / groups.len() as u32).min(Duration::from_millis(150));
+    let stagger = match ticker {
+        Some(_) => Duration::ZERO,
+        None => (text.length / 4 / groups.len() as u32).min(Duration::from_millis(150)),
+    };
     let mut out = Vec::new();
     for (k, (chars, y)) in groups.into_iter().enumerate() {
         let line = Text {
@@ -1215,17 +1234,17 @@ fn text_events(text: &Text, t: &Timeline) -> Vec<(Duration, Duration, u8, String
         let bw = lines.iter().map(|l| measure(l)).fold(0.0, f64::max);
         let top = ay + y - [n * size, n * size / 2.0, 0.0][row as usize];
         let left = |lw: f64| ax - col * lw;
-        // The ticker moves everything from just off the right edge to just
-        // off the left one.
-        let ticker = (text.animate == Animate::Ticker).then(|| (w - left(bw), -bw - left(bw)));
 
         let mut shapes = Vec::new();
         if let Some(r) = text.radius {
             let pad = s.outline * h;
+            let (x, y) = (left(bw) - pad, top - pad);
             let (bw, bh) = (bw + 2.0 * pad, n * size + 2.0 * pad);
             let color = text.accent.unwrap_or(s.accent);
-            let at = (left(bw - 2.0 * pad) - pad, top - pad);
-            shapes.push((rounded_rect(bw, bh, r.min(bh / 2.0)), color, at, false));
+            // Anchored like the text, so both scale about the same point.
+            let at = (x + col * bw, y + [1.0, 0.5, 0.0][row as usize] * bh);
+            let body = rounded_rect(bw, bh, r.min(bh.min(bw) / 2.0));
+            shapes.push((body, color, align, at, false));
         }
         if let Some(color) = text.marker {
             for (i, l) in lines.iter().enumerate() {
@@ -1236,16 +1255,16 @@ fn text_events(text: &Text, t: &Timeline) -> Vec<(Duration, Duration, u8, String
                     let (x0, x1) = (measure(&l[..a]), measure(&l[..b]) - spacing);
                     let body = rounded_rect(x1 - x0 + 0.1 * size, 0.3 * size, 0.06 * size);
                     let at = (x + x0 - 0.05 * size, top + (i as f64 + 0.6) * size);
-                    shapes.push((body, color, at, true));
+                    shapes.push((body, color, 7, at, true));
                     from = b;
                 }
             }
         }
-        let (bx, by) = anchor(&s, 7, w, h);
-        for (body, color, at, sweep) in shapes {
+        for (body, color, align, at, sweep) in shapes {
             let kind = Kind::Shape { body, color, sweep };
+            let (bx, by) = anchor(&s, align, w, h);
             let shift = (at.0 - bx, at.1 - by);
-            for (a, b, body) in line_events(&line, t, 7, size, shift, &kind, &[], ticker) {
+            for (a, b, body) in line_events(&line, t, align, size, shift, &kind, &[], ticker) {
                 out.push((a, b, 0, body));
             }
         }
@@ -1377,9 +1396,9 @@ fn line_events(
         Kind::Shadow(sh) => Some(*sh),
         _ => None,
     };
-    let shape = match kind {
-        Kind::Shape { body, .. } => Some(body),
-        _ => None,
+    let (shape, sweep) = match kind {
+        Kind::Shape { body, sweep, .. } => (Some(body), *sweep),
+        _ => (None, false),
     };
     // A ticker runs to the end; a shape has no letters to type or count.
     let exit = if text.animate == Animate::Ticker {
@@ -1387,13 +1406,20 @@ fn line_events(
     } else {
         text.exit
     };
-    let animate = match text.animate {
-        Animate::Typewriter | Animate::Words | Animate::Counter | Animate::CharsUp
-            if shape.is_some() =>
-        {
-            Animate::Fade
-        }
-        a => a,
+    // Shapes skip what only letters can do: color flashes, clipping to the
+    // text, and (for a sweeping marker) scaling.
+    let animate = match (shape.is_some(), text.animate) {
+        (true, Animate::MaskReveal) => Animate::SlideUp,
+        (true, Animate::Pop | Animate::ZoomOut) if sweep => Animate::Fade,
+        (
+            true,
+            Animate::Typewriter
+            | Animate::Words
+            | Animate::Counter
+            | Animate::CharsUp
+            | Animate::Glitch,
+        ) => Animate::Fade,
+        (_, a) => a,
     };
     let (w, h) = (t.width as f64, t.height as f64);
     let s = style(text.preset);
@@ -1487,7 +1513,7 @@ fn line_events(
             format!("\\move({:.0},{ay:.0},{:.0},{ay:.0})", ax + from, ax + to)
         }
     };
-    if let Kind::Shape { sweep: true, .. } = kind {
+    if sweep {
         anim.push_str("\\fscx0\\t(250,600,\\fscx100)");
     }
     let pos_for = |anim: &str| {
@@ -1957,14 +1983,17 @@ mod tests {
                 {{"text":"AB","preset":"badge","radius":1000,"animate":"none"}},
                 {{"text":"A**B**","marker":"#ff0000","animate":"none"}},
                 {{"text":"AB","animate":"ticker"}},
-                {{"text":"AB","animate":"chars-up"}}]}}"##,
+                {{"text":"AB","animate":"chars-up"}},
+                {{"text":"A","preset":"badge","radius":1000,"animate":"none"}}]}}"##,
             font
         ));
         // Badge: "AB" is 30.2 px of glyphs plus 2 × 4.3 px spacing, padded
         // by 8.6 px: a 56.2 × 47.5 pill whose radius is half its height.
         assert!(
             e[0].starts_with("Dialogue: 0,")
-                && e[0].contains("\\p1\\pos(932,348)}m 23.8 0 l 32.4 0"),
+                && e[0].contains(
+                    "\\an8\\1c&H5777D9&\\1a&H00&\\bord0\\shad0\\p1\\pos(960,348)}m 23.8 0 l 32.4 0"
+                ),
             "{}",
             e[0]
         );
@@ -1980,13 +2009,15 @@ mod tests {
         // Ticker: 91.8 px wide, from off the right edge to off the left one.
         assert!(e[4].contains("\\move(1966,540,-46,540)"), "{}", e[4]);
         // chars-up: one rising event per letter, the second a step later.
-        assert_eq!(e.len(), 7, "{:?}", e);
+        assert_eq!(e.len(), 9, "{:?}", e);
         assert!(e[5].contains("\\move(") && e[5].ends_with("}A"), "{}", e[5]);
         assert!(
             e[6].starts_with("Dialogue: 1,0:00:00.04,") && e[6].ends_with("}B"),
             "{}",
             e[6]
         );
+        // A box narrower than it is tall rounds into a circle, not a bowtie.
+        assert!(e[7].contains("}m 19.9 0 l 19.9 0"), "{}", e[7]);
     }
 
     #[test]

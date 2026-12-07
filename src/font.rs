@@ -50,19 +50,27 @@ fn u32_at(d: &[u8], at: usize) -> Option<u32> {
 }
 
 impl Font {
-    pub fn load(path: &Path) -> Result<Font, String> {
-        let data = std::fs::read(path).map_err(|e| e.to_string())?;
-        Font::parse(data).ok_or_else(|| "its tables could not be read".into())
+    /// Every face in the file that can be measured; none for a file this
+    /// reader does not understand (libass may still draw it).
+    pub fn load(path: &Path) -> Vec<Font> {
+        let Ok(data) = std::fs::read(path) else {
+            return vec![];
+        };
+        let bases: Vec<usize> = if data.get(..4) == Some(b"ttcf") {
+            (0..u32_at(&data, 8).unwrap_or(0) as usize)
+                .filter_map(|i| Some(u32_at(&data, 12 + 4 * i)? as usize))
+                .collect()
+        } else {
+            vec![0]
+        };
+        bases
+            .into_iter()
+            .filter_map(|base| Font::parse(data.clone(), base))
+            .collect()
     }
 
-    fn parse(data: Vec<u8>) -> Option<Font> {
+    fn parse(data: Vec<u8>, base: usize) -> Option<Font> {
         let d = &data;
-        // A collection: measure its first font.
-        let base = if d.get(..4)? == b"ttcf" {
-            u32_at(d, 12)? as usize
-        } else {
-            0
-        };
         let table = |tag: &[u8]| -> Option<usize> {
             (0..u16_at(d, base + 4)? as usize)
                 .map(|i| base + 12 + 16 * i)
@@ -96,11 +104,8 @@ impl Font {
             let bytes = d.get(at..at + u16_at(d, r + 8)? as usize)?;
             let text = match platform {
                 0 | 3 => String::from_utf16_lossy(
-                    &bytes
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|b| u16::from_be_bytes(*b))
+                    &(0..bytes.len() / 2)
+                        .filter_map(|i| u16_at(bytes, 2 * i))
                         .collect::<Vec<_>>(),
                 ),
                 _ => bytes.iter().map(|&b| b as char).collect(),
@@ -237,7 +242,7 @@ pub mod tests {
 
     #[test]
     fn reads_family_weight_and_advances() {
-        let f = Font::parse(tiny("Brand", 900)).unwrap();
+        let f = Font::parse(tiny("Brand", 900), 0).unwrap();
         assert_eq!((f.family.as_str(), f.weight), ("Brand", 900));
         // (600 + 400 + 600) units at 100 px for 1000 units, plus 2 px a letter.
         assert_eq!(f.width("ABA", 100.0, 2.0), 166.0);
